@@ -1,4 +1,4 @@
-from fastapi import FastAPI
+from fastapi import FastAPI,HTTPException
 from sqlalchemy import text
 from src.database.db import engine
 
@@ -26,3 +26,29 @@ def get_events(limit: int = 10, source: str = None):
         rows = conn.execute(text(query), params).mappings().all()
 
     return [dict(row) for row in rows]
+
+
+@app.get("/recommend/{event_id}")
+def recommend(event_id: int, limit: int = 5):
+    """Возвращает список похожих выставок для заданного event_id."""
+    with engine.connect() as conn:
+        # Получаем вектор целевой выставки
+        target = conn.execute(
+            text("SELECT embedding FROM events WHERE id = :id"),
+            {"id": event_id}
+        ).scalar()
+
+        if not target:
+            raise HTTPException(status_code=404, detail="Событие не найдено или у него нет эмбеддинга.")
+
+        # Ищем ближайшие
+        query = text("""
+            SELECT id, title, 1 - (embedding <=> :target) as similarity, url
+            FROM events
+            WHERE id != :id AND embedding IS NOT NULL
+            ORDER BY embedding <=> :target
+            LIMIT :limit;
+        """)
+        results = conn.execute(query, {"target": target, "id": event_id, "limit": limit}).mappings().all()
+
+    return [dict(row) for row in results]
