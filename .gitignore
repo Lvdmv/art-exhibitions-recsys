@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Виртуальные окружения
+venv/
+.venv/
+env/
+
+# Секреты (ОБЯЗАТЕЛЬНО)
+.env
+
+# Telethon (ОЧЕНЬ ВАЖНО)
+*.session
+*.session-journal
+
+# IDE / Редакторы
+.idea/
+.vscode/
+*.swp
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+
+# Данные (если начнете складывать локально)
+data/
