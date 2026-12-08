@@ -14,11 +14,15 @@ API_URL = "https://api.vk.com/method/wall.get"
 
 # Публичные сообщества галерей и музеев (domain — часть ссылки после vk.com/)
 GROUPS = [
-    "vk_group_23",              # Gallery 57 (уже работает)
-    "vk_old_group_06",            # VK Group A (много анонсов выставок)
-    "vk_old_group_07",          # VK Group C (федеральные события)
-    "vk_group_25",           # Gallery 37
-    "vk_old_group_08"    # Gallery Y
+    "vk_group_23",              # Gallery 57
+    "vk_group_25",           # VK Group G
+    "vk_old_group_01",        # Museum Z
+    "vk_old_group_02",            # Gallery 18
+    "vk_group_38",         # Gallery 7
+    "vk_group_49",     # VK Group T
+    "vk_old_group_03",    # Gallery 2 (в VK)
+    "vk_old_group_04",    # Gallery 55
+    "vk_old_group_05",      # VK Group Z (если есть)
 ]
 
 DATE_RE = re.compile(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})")
