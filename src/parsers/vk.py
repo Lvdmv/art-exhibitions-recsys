@@ -69,6 +69,16 @@ def parse_group(domain: str, count: int = 50):
         title = text.split("\n", 1)[0][:500]
         post_id = post["id"]
         owner_id = post["owner_id"]
+        image_url = None
+
+        if 'attachments' in post:
+            for att in post['attachments']:
+                if att['type'] == 'photo':
+                    # Берем картинку с максимальным разрешением
+                    sizes = att['photo']['sizes']
+                    max_size = max(sizes, key=lambda x: x['width'] * x['height'])
+                    image_url = max_size['url']
+                    break
 
         insert_event({
             "source": "vk",
@@ -81,6 +91,7 @@ def parse_group(domain: str, count: int = 50):
             "address": None,
             "url": f"https://vk.com/{domain}?w=wall{owner_id}_{post_id}",
             "raw_text": text,
+            "image_url": image_url,
         })
         saved += 1
 

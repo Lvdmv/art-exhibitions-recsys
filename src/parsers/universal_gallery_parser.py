@@ -83,6 +83,20 @@ def parse_gallery(gallery_config):
                 # Оставляем только заголовки, где есть слово "выставка" или они начинаются с кавычек
                 if not title or not ("выставк" in title.lower() or title.startswith("«")):
                     continue
+            # Ищем картинку внутри карточки
+            image_url = None
+            img_tag = card.find('img')
+            if img_tag:
+                # Проверяем атрибуты в порядке приоритета
+                for attr in ['data-src', 'data-original', 'src']:
+                    val = img_tag.get(attr)
+                    if val and not val.startswith('data:image'):
+                        image_url = val
+                        break
+                # Делаем ссылку абсолютной, если нужно
+                if image_url and image_url.startswith('/'):
+                    image_url = gallery_config["base_url"] + image_url
+
 
             # Делаем ссылку абсолютной
             if link.startswith('/'):
@@ -91,7 +105,7 @@ def parse_gallery(gallery_config):
             # Сохраняем в базу
             insert_event({
                 "source": name,
-                "source_id": link,  # Используем ссылку как уникальный ID
+                "source_id": link,
                 "title": title[:500],
                 "description": None,
                 "start_date": None,
@@ -99,7 +113,8 @@ def parse_gallery(gallery_config):
                 "city": city,
                 "address": None,
                 "url": link,
-                "raw_text": title,  # Пока только заголовок
+                "raw_text": title,
+                "image_url": image_url,
             })
             count += 1
         except Exception as e:
