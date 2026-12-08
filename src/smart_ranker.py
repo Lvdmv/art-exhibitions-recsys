@@ -62,12 +62,17 @@ def get_next_recommendations(limit=5):
         else:
             # Ищем ближайшие к профилю
             query = text("""
-                SELECT id, title, url, 1 - (embedding <=> CAST(:profile AS vector)) as similarity
-                FROM events
-                WHERE expert_status IS NULL AND embedding IS NOT NULL
-                ORDER BY embedding <=> CAST(:profile AS vector)
-                LIMIT :limit;
-            """)
+                            SELECT id, title, url, summary, category, city, start_date,
+                                   1 - (embedding <=> CAST(:profile AS vector)) as similarity
+                            FROM events
+                            WHERE expert_status IS NULL 
+                              AND embedding IS NOT NULL
+                              AND (end_date IS NULL OR end_date >= CURRENT_DATE)
+                              AND (summary IS NOT NULL OR category IS NOT NULL)
+                              AND (end_date IS NULL OR end_date >= CURRENT_DATE)
+                            ORDER BY embedding <=> CAST(:profile AS vector)
+                            LIMIT :limit;
+                        """)
             results = conn.execute(query, {"profile": profile, "limit": limit}).mappings().all()
 
     return results

@@ -17,6 +17,7 @@ bot = Bot(token=TOKEN)
 # Словарь для хранения ID последней выставки для каждого пользователя
 last_event_id = {}
 
+
 async def send_next_event(peer_id):
     recs = get_next_recommendations(limit=1)
     if not recs:
@@ -28,18 +29,34 @@ async def send_next_event(peer_id):
         return
 
     event = recs[0]
+    print(f"DEBUG: Бот получил событие: ID={event['id']}, summary={event.get('summary')}, category={event.get('category')}")
     event_id = event['id']
     title = event['title']
     url = event['url']
+    summary = event.get('summary')
+    category = event.get('category')
+    city = event.get('city')
+    start_date = event.get('start_date')
 
-    # Сохраняем ID, чтобы потом обновить статус
     last_event_id[peer_id] = event_id
 
-    text_content = (
-        f"{title}\n\n"
-        f"Ссылка: {url}\n\n"
-        f"Напишите '+', чтобы добавить в избранное, или '-' чтобы пропустить."
-    )
+    # Формируем красивое сообщение
+    text_content = f"{title}\n\n"
+    if 'summary' in event and event['summary']:
+        text_content += f"{event['summary']}\n\n"
+
+    if 'category' in event and event['category']:
+        text_content += f"Категория: {event['category']}\n"
+
+    if 'city' in event and event['city']:
+        text_content += f"Город: {event['city']}\n"
+
+    if 'start_date' in event and event['start_date']:
+        # Обрезаем время, оставляем только дату
+        date_str = str(event['start_date']).split(' ')[0]
+        text_content += f"Дата: {date_str}\n"
+
+    text_content += f"\nСсылка: {url}"
 
     keyboard = Keyboard(one_time=False, inline=False)
     keyboard.add(Text("👍 Лайк", payload={"action": "like", "event_id": event_id}), color=KeyboardButtonColor.POSITIVE)

@@ -1,0 +1,143 @@
+import ollama
+import json
+from sqlalchemy import text
+from src.database.db import engine
+from datetime import datetime
+
+def extract_with_llm(raw_text: str):
+    """Просит локальную модель извлечь данные и вернуть JSON."""
+    if not raw_text:
+        return None
+
+    # Промпт (инструкция) для модели
+    prompt = f"""
+            Ты — опытный арт-критик и куратор. Твоя задача — проанализировать текст и сделать из него краткую, ёмкую карточку выставки.
+
+            Если это анонс культурного события (выставка, лекция, перформанс), извлеки:
+            1. Название (title) — сделай его чистым и коротким (до 100 символов). Если в тексте есть кавычки, оставь название в них.
+            2. Краткое описание (summary) — напиши 1-2 предложения, которые объясняют СУТЬ события (о чём оно, какие темы поднимает, какие художники участвуют). НЕ ПЕРЕПИСЫВАЙ текст поста, а СФОРМУЛИРУЙ его кратко. Пиши ТОЛЬКО на русском языке, без английских слов.
+            3. Дату начала в формате YYYY-MM-DD (start_date).
+            4. Дату окончания в формате YYYY-MM-DD (end_date).
+            5. Город (city) — если можешь определить (например, Эрарта — Санкт-Петербург, Гараж — Москва). Если не знаешь, оставь пустую строку.
+            6. Адрес (address). Если нет, оставь пустую строку.
+            7. Категорию (category) — выбери ОДНО из: "Современное искусство", "Классика", "Декоративно-прикладное", "Фотография", "Другое".
+
+            ВАЖНО: 
+            - Весь ответ должен быть строго на РУССКОМ языке.
+            - Если в тексте есть английские слова (например, "organize", "art", "zin"), переведи их на русский или замени на аналоги.
+            - В поле "summary" не должно быть повторов названия (title).
+            - Если это просто новость, реклама или меню (а не событие), верни пустой JSON {{}}.
+            - Верни ТОЛЬКО валидный JSON, без лишних слов.
+
+            Текст:
+            {raw_text}
+            """
+
+    try:
+        # Отправляем запрос локальной модели
+        response = ollama.chat(
+            model='deepseek-r1:7b',
+            messages=[{'role': 'user', 'content': prompt}],
+            format='json'  # Принудительно требуем JSON на выходе
+        )
+
+        content = response['message']['content']
+        data = json.loads(content)
+        return data
+    except Exception as e:
+        print(f"Ошибка LLM: {e}")
+        return None
+
+
+def parse_date(date_str):
+    if not date_str or not isinstance(date_str, str):
+        return None
+    try:
+        # Пытаемся преобразовать строку в дату (формат YYYY-MM-DD)
+        return datetime.strptime(date_str.strip(), "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        # Если не получилось (например, "tbd", "N/A", "лето 2026"), возвращаем None
+        return None
+
+
+def enrich_with_llm():
+    # Берем события, где есть текст, но нет дат (или они мусорные)
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT id, title, raw_text 
+            FROM events 
+            WHERE raw_text IS NOT NULL 
+              AND (start_date IS NULL OR address IS NULL)
+            --LIMIT 50 
+        """)).mappings().all()
+
+    print(f"Найдено {len(rows)} событий для LLM-обработки.")
+
+    for row in rows:
+        event_id = row['id']
+        title = row['title']
+        raw_text = row['raw_text']
+
+        print(f"Обрабатываем ID {event_id}: {title[:40]}...")
+
+        # Отправляем в модель
+        extracted = extract_with_llm(raw_text)
+
+        # Если модель поняла, что это не выставка (пустой JSON)
+        if not extracted:
+            print(f"Модель определила ID {event_id} как мусор (не выставка).")
+            # Можно удалить или пометить
+            # with engine.connect() as conn:
+            #     conn.execute(text("DELETE FROM events WHERE id = :id"), {"id": event_id})
+            continue
+
+        # Обновляем базу
+
+        # Очищаем пустые строки и невалидные значения (превращаем их в None)
+        start_val = parse_date(extracted.get("start_date"))
+        end_val = parse_date(extracted.get("end_date"))
+
+        # Адрес и город просто проверяем на пустоту
+        addr_val = extracted.get("address")
+        city_val = extracted.get("city")
+        summary_val = extracted.get("summary")
+
+        if addr_val in ["", "N/A", "Undefined", "None"]:
+            addr_val = None
+        if city_val in ["", "N/A", "Undefined", "None"]:
+            city_val = None
+        # Если модель не нашла город, ставим дефолтный
+        if not city_val:
+            city_val = "Санкт-Петербург"
+
+        # Если summary содержит мусор (например, "event not found"), ставим None
+        if summary_val and ("event not found" in summary_val.lower() or "не найдено" in summary_val.lower()):
+            summary_val = None
+
+        # Обновляем базу
+        with engine.begin() as conn:
+            conn.execute(text("""
+                        UPDATE events 
+                        SET start_date = :start_date,
+                            end_date = :end_date,
+                            address = :address,
+                            city = :city,
+                            summary = :summary,
+                            category = :category
+                        WHERE id = :id
+                    """), {
+                "start_date": start_val,
+                "end_date": end_val,
+                "address": addr_val,
+                "city": city_val,
+                "summary": summary_val,
+                "category": extracted.get("category"),
+                "id": event_id
+            })
+        print(f"✅ Обновлено ID {event_id}: {extracted.get('start_date')} - {extracted.get('end_date')}")
+
+    print("LLM-обогащение завершено!")
+
+
+if __name__ == "__main__":
+    enrich_with_llm()
