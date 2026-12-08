@@ -14,11 +14,15 @@ API_URL = "https://api.vk.com/method/wall.get"
 
 # Публичные сообщества галерей и музеев (domain — часть ссылки после vk.com/)
 GROUPS = [
-    "erarta",              # Эрарта (уже работает)
-    "artguide",            # Артгид (много анонсов выставок)
-    "culture_ru",          # Культура.РФ (федеральные события)
-    "garagemca",           # Музей «Гараж»
-    "tretyakov_gallery"    # Третьяковская галерея
+    "erarta",              # Эрарта
+    "garagemca",           # Гараж
+    "moscowmuseum",        # Московский музей современного искусства
+    "winzavod",            # Винзавод
+    "mythgallery",         # MYTH Gallery
+    "trianglegallery",     # Triangle Gallery
+    "annanova_gallery",    # Anna Nova (в VK)
+    "kuryokhin_center",    # Центр Курёхина
+    "marina_gallery",      # Марина Гисич (если есть)
 ]
 
 DATE_RE = re.compile(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})")
