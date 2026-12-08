@@ -9,11 +9,32 @@ model = SentenceTransformer(EMBEDDING_MODEL_NAME)
 
 def generate():
     with engine.connect() as conn:
-        rows = conn.execute(text("SELECT id, title, raw_text FROM events WHERE raw_text IS NOT NULL")).mappings().all()
+        # 1. Берем только те записи, где LLM нашла данные
+        # И где эмбеддинг еще не посчитан
+        query = text("""
+                    SELECT id, title, summary, category, raw_text 
+                    FROM events 
+                    WHERE (summary IS NOT NULL OR category IS NOT NULL)
+                      AND embedding IS NULL
+                """)
+        rows = conn.execute(query).mappings().all()
 
     print(f"Генерация эмбеддингов для {len(rows)} событий...")
     for row in rows:
-        text_to_embed = f"{row['title']} {row['raw_text']}"
+        # 2. Формируем чистый текст для эмбеддинга
+        text_parts = [row['title']]
+
+        if row['summary']:
+            text_parts.append(row['summary'])
+        if row['category']:
+            text_parts.append(f"Категория: {row['category']}")
+
+        # Если вдруг summary нет, берем сырой текст (но обрезаем)
+        # if not row['summary'] and row['raw_text']:
+        #     text_parts.append(row['raw_text'][:500])
+
+        text_to_embed = " ".join(text_parts)
+
         vec = model.encode(text_to_embed).tolist()
 
         with engine.connect() as conn:
