@@ -62,7 +62,7 @@ def get_next_recommendations(limit=5):
         else:
             # Ищем ближайшие к профилю
             query = text("""
-                            SELECT id, title, url, summary, category, city, start_date,
+                            SELECT id, title, url, summary, category, city, start_date, image_url,
                                    1 - (embedding <=> CAST(:profile AS vector)) as similarity
                             FROM events
                             WHERE expert_status IS NULL 

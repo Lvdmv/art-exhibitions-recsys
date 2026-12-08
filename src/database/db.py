@@ -34,15 +34,16 @@ def insert_event(event: dict):
     """Вставляет событие в БД. Если событие с таким source и source_id уже есть — обновляет его."""
     query = text("""
         INSERT INTO events (source, source_id, title, description,
-                            start_date, end_date, city, address, url, raw_text)
+                            start_date, end_date, city, address, url, raw_text, image_url)
         VALUES (:source, :source_id, :title, :description,
-                :start_date, :end_date, :city, :address, :url, :raw_text)
+                :start_date, :end_date, :city, :address, :url, :raw_text, :image_url)
         ON CONFLICT (source, source_id) DO UPDATE SET
             title = EXCLUDED.title,
             description = EXCLUDED.description,
             start_date = EXCLUDED.start_date,
             end_date = EXCLUDED.end_date,
-            address = EXCLUDED.address;
+            address = EXCLUDED.address,
+            image_url = EXCLUDED.image_url;
     """)
     try:
         with engine.connect() as conn:
