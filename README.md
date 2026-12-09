@@ -1,44 +1,155 @@
-# Art Exhibitions RecSys
+# 🎨 Art Exhibitions RecSys
 
-End-to-end система сбора и рекомендации выставок современного искусства (парсеры + NLP + RecSys).
+**End-to-end система сбора и рекомендации выставок современного искусства** (парсеры + NLP + LLM-обогащение + RecSys).
 
-## 🚀 Текущий статус (MVP)
-- [x] Сбор данных из ВКонтакте (парсер на Python + VK API)
-- [x] Хранение данных в PostgreSQL (Docker)
-- [x] Отдача данных через FastAPI (эндпоинт `/events`)
+[![Python](https://img.shields.io/badge/Python-3.14-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![pgvector](https://img.shields.io/badge/pgvector-0.7+-blueviolet)](https://github.com/pgvector/pgvector)
+[![Ollama](https://img.shields.io/badge/Ollama-Local%20LLM-black)](https://ollama.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-## 🛠️ Стек технологий
-- **Язык:** Python 3.14
-- **База данных:** PostgreSQL 15 (в Docker)
-- **ORM:** SQLAlchemy
-- **Веб-фреймворк:** FastAPI + Uvicorn
-- **Парсинг:** Requests, VK API
-- **NLP (в процессе):** Natasha, Razdel
+---
 
-## 📦 Как запустить локально
-1. Клонируйте репозиторий:
-   ```bash
-   git clone https://github.com/Lvdmv/art-exhibitions-recsys.git
-   cd art-exhibitions-recsys
+## 📖 О проекте
 
-2. Создайте виртуальное окружение и установите зависимости:
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # для Windows: venv\Scripts\activate
-   pip install -r requirements.txt
-4. Запустите базу данных:
-   ```bash
-   docker-compose up -d
-6. Инициализируйте БД:
-   ```bash
-   python -c "from src.database.db import init_db; init_db()" 
-8. Запустите API:
-   ```bash
-   uvicorn src.main:app --reload
+Классические рекомендательные системы (например, для кино) работают с чёткими жанрами и рейтингами. В мире современного искусства всё иначе: вкусы субъективны, а данные приходят из «грязных» источников (соцсети, сайты галерей).
 
-📈 Планы по развитию:
-- [x] Извлечение сущностей (даты, адреса) из текстов постов (NLP)
-- [x] Интеграция с Telegram-каналами галерей
-- [x] Построение эмбеддингов для семантического поиска (Qdrant)
-- [x] Разработка рекомендательной системы (Content-Based + Ranking)
+Этот проект решает задачу **поиска и рекомендации выставок** с нуля:
+
+* Собирает данные из **16+ сообществ ВКонтакте** и **сайтов галерей**.
+* Очищает тексты от мусора (навигация, реклама).
+* Использует **локальные LLM** (Qwen 2.5 + DeepSeek) для извлечения дат, категорий и написания кратких описаний.
+* Строит **векторные эмбеддинги** и ищет похожие выставки через `pgvector`.
+* Выдаёт персонализированные рекомендации в **VK-боте** с картинками и кнопками для фидбека.
+
+---
+
+## 🏗 Архитектура
+
+```mermaid
+graph TD
+    A[VK API / Сайты галерей] -->|Парсинг| B[(PostgreSQL)]
+    B -->|Фильтрация мусора| C[Filter Events]
+    C -->|LLM Обогащение| D[Qwen 2.5]
+    D -->|Сложные случаи| E[DeepSeek R1]
+    E -->|Генерация векторов| F[pgvector]
+    F -->|Retrieval (Кандидаты)| G[Smart Ranker]
+    G -->|Ranking (Финальный топ)| H[VK Bot / Telegram Bot]
+    H -->|Фидбек| B
+```
+
+---
+
+## 🔄 Как работает система (две стадии)
+
+```text
+Retrieval (Кандидатогенерация):
+  Когда вы запрашиваете выставки, система ищет в pgvector топ-50 наиболее
+  похожих на ваш профиль выставок (по косинусному сходству эмбеддингов).
+  Это быстрый этап, который отсеивает явно нерелевантные варианты.
+
+Ranking (Финальное ранжирование):
+  Из этих 50 кандидатов система выбирает топ-1 для показа.
+  Сейчас используется Content-Based подход (близость к вашему профилю
+  лайков/дизлайков). В будущем планируется обучить CatBoost-ранкер на
+  собранном фидбеке (лайки/скипы), чтобы учитывать не только сходство,
+  но и вероятность, что выставка вам понравится.
+```
+
+---
+
+## 🛠 Стек технологий
+
+```text
+Компонент          Технологии
+─────────────────  ────────────────────────────────────────────────────────
+Язык               Python 3.14
+База данных        PostgreSQL 15 + pgvector (HNSW индекс)
+ORM                SQLAlchemy 2.0
+Парсинг            requests, BeautifulSoup, VK API
+LLM                Ollama (Qwen 2.5 7B, DeepSeek R1 7B) — работают локально
+Эмбеддинги         sentence-transformers (paraphrase-multilingual-MiniLM-L12-v2)
+Бот                vkbottle (ВКонтакте)
+Оркестрация        Python subprocess (кастомный пайплайн)
+Контейнеризация    Docker, Docker Compose
+```
+
+---
+
+## 🚀 Быстрый старт
+
+### 1. Клонирование и настройка
+
+```bash
+git clone https://github.com/Lvdmv/art-exhibitions-recsys.git
+cd art-exhibitions-recsys
+python -m venv venv
+source venv/bin/activate  # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### 2. Настройка окружения
+
+Создайте файл `.env` в корне проекта:
+
+```env
+# База данных
+POSTGRES_USER=user
+POSTGRES_PASSWORD=password
+POSTGRES_DB=exhibitions
+POSTGRES_HOST=localhost
+POSTGRES_PORT=5432
+
+# ВКонтакте
+VK_ACCESS_TOKEN=ваш_токен_для_парсинга
+VK_GROUP_TOKEN=ваш_токен_для_бота
+```
+
+### 3. Запуск базы данных
+
+```bash
+docker-compose up -d
+```
+
+### 4. Инициализация БД и запуск пайплайна
+
+```bash
+# Создать таблицы
+python -c "from src.database.db import init_db; init_db()"
+
+# Запустить полный пайплайн (парсинг -> фильтрация -> LLM -> эмбеддинги)
+python pipeline.py
+```
+
+### 5. Запуск бота
+
+```bash
+python -m src.bot.vk_bot
+```
+
+---
+
+## 📊 Что уже сделано (Roadmap)
+
+- [x] Инкрементальный парсинг VK (по дате) и галерей (по URL).
+- [x] Очистка текстов от навигации и мусора.
+- [x] Двухуровневое LLM-обогащение (Qwen + DeepSeek).
+- [x] Извлечение дат, категорий, городов и генерация summary.
+- [x] Векторный поиск через pgvector (HNSW).
+- [x] Content-Based рекомендации (учёт лайков и дизлайков).
+- [x] VK-бот с картинками и кнопками разметки (текущий интерфейс).
+- [ ] Обучение CatBoost-ранкера на собранном фидбеке (второй этап ранжирования).
+- [ ] Telegram-бот как альтернативный интерфейс (в планах).
+- [ ] Автоматизация запуска через Airflow (ежедневное обновление).
+
+---
+
+## 🤝 Как внести вклад
+
+Проект открыт для предложений. Если вы хотите добавить новую галерею или улучшить промпт для LLM — создавайте Issue или Pull Request.
+
+---
+## 📄 Лицензия
+
+Этот проект распространяется под лицензией MIT. Смотрите файл LICENSE для подробностей.
 
