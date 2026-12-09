@@ -5,6 +5,7 @@ __pycache__/
 *.egg-info/
 .installed.cfg
 *.egg
+*.pyc
 
 # Виртуальные окружения
 venv/
@@ -30,3 +31,8 @@ env/
 data/
 
 .vkbottle/
+
+
+
+
+
