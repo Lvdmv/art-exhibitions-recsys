@@ -30,8 +30,8 @@ def generate():
             text_parts.append(f"Категория: {row['category']}")
 
         # Если вдруг summary нет, берем сырой текст (но обрезаем)
-        # if not row['summary'] and row['raw_text']:
-        #     text_parts.append(row['raw_text'][:500])
+        if not row['summary'] and row['raw_text']:
+            text_parts.append(row['raw_text'][:500])
 
         text_to_embed = " ".join(text_parts)
 

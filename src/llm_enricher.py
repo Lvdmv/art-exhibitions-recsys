@@ -3,6 +3,7 @@ import json
 from sqlalchemy import text
 from src.database.db import engine
 from datetime import datetime
+import config
 
 def extract_with_llm(raw_text: str):
     """Просит локальную модель извлечь данные и вернуть JSON."""
@@ -37,7 +38,7 @@ def extract_with_llm(raw_text: str):
     try:
         # Отправляем запрос локальной модели
         response = ollama.chat(
-            model='deepseek-r1:7b',
+            model=config.LLM_MODEL_NAME,
             messages=[{'role': 'user', 'content': prompt}],
             format='json'  # Принудительно требуем JSON на выходе
         )
@@ -68,11 +69,13 @@ def enrich_with_llm():
             SELECT id, title, raw_text 
             FROM events 
             WHERE raw_text IS NOT NULL 
-              AND (start_date IS NULL OR address IS NULL)
+              --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
+              AND (summary IS NULL OR category IS NULL)
             --LIMIT 50 
         """)).mappings().all()
 
     print(f"Найдено {len(rows)} событий для LLM-обработки.")
+
 
     for row in rows:
         event_id = row['id']
@@ -81,8 +84,11 @@ def enrich_with_llm():
 
         print(f"Обрабатываем ID {event_id}: {title[:40]}...")
 
+        # ОБРЕЗАЕМ ТЕКСТ ДО 1000 СИМВОЛОВ (чтобы ускорить LLM)
+        raw_text_short = raw_text[:1000] if raw_text else ""
+
         # Отправляем в модель
-        extracted = extract_with_llm(raw_text)
+        extracted = extract_with_llm(raw_text_short)
 
         # Если модель поняла, что это не выставка (пустой JSON)
         if not extracted:
@@ -141,4 +147,12 @@ def enrich_with_llm():
 
 
 if __name__ == "__main__":
+    import sys
+
+    # Если передана модель в аргументах, используем её
+    if len(sys.argv) > 1:
+        import config
+
+        config.LLM_MODEL_NAME = sys.argv[1]
+
     enrich_with_llm()

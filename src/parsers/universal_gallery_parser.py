@@ -1,13 +1,24 @@
 import requests
 import time
 from bs4 import BeautifulSoup
-from src.database.db import insert_event
+from src.database.db import insert_event, engine
 from galleries_config import GALLERIES
+from sqlalchemy import text
 
 # Заголовки, чтобы нас не блокировали как бота
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
+
+def is_url_exists(url: str) -> bool:
+    """Проверяет, есть ли уже такая ссылка в базе."""
+    with engine.connect() as conn:
+        result = conn.execute(
+            text("SELECT 1 FROM events WHERE source_id = :url LIMIT 1"),
+            {"url": url}
+        ).scalar()
+    return result is not None
+
 
 def parse_gallery(gallery_config):
     name = gallery_config["name"]
@@ -101,6 +112,9 @@ def parse_gallery(gallery_config):
             # Делаем ссылку абсолютной
             if link.startswith('/'):
                 link = gallery_config["base_url"] + link
+
+            if is_url_exists(link):
+                continue
 
             # Сохраняем в базу
             insert_event({

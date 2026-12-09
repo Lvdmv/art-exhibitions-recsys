@@ -2,18 +2,17 @@ import subprocess
 import sys
 
 
-def run_step(script_name, description):
+def run_step(script_name, description, extra_args=None):
     print(f"\n{'=' * 50}")
     print(f"Запуск: {description}")
     print(f"{'=' * 50}")
 
+    cmd = [sys.executable, "-m", script_name]
+    if extra_args:
+        cmd.extend(extra_args)
+
     try:
-        # Запускаем скрипт как отдельный процесс
-        result = subprocess.run(
-            [sys.executable, "-m", script_name],
-            check=True,
-            text=True
-        )
+        result = subprocess.run(cmd, check=True, text=True)
         print(f"Успешно завершено: {description}")
     except subprocess.CalledProcessError as e:
         print(f"Ошибка в шаге '{description}': {e}")
@@ -30,10 +29,24 @@ if __name__ == "__main__":
     # 2. Фильтрация мусора
     run_step("src.filter_events", "Фильтрация мусора (навигация, аудиогиды)")
 
-    # 3. LLM-обогащение
-    run_step("src.llm_enricher", "LLM-обогащение (даты, категории, summary)")
+    # 3. LLM-обогащение (сначала быстрая модель, потом умная)
+    run_step(
+        "src.llm_enricher",
+        "LLM-обогащение (Qwen 2.5)",
+        extra_args=["modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"]
+    )
+    run_step(
+        "src.llm_enricher",
+        "LLM-обогащение (DeepSeek для сложных случаев)",
+        extra_args=["deepseek-r1:7b"]
+    )
+
+    # 3.5. Очистка записей, которые не смогли обработать LLM
+    run_step("src.cleanup_nulls", "Очистка записей без данных от LLM")
 
     # 4. Генерация эмбеддингов
     run_step("src.generate_embeddings", "Генерация эмбеддингов")
+
+
 
     print("\nПАЙПЛАЙН ЗАВЕРШЕН УСПЕШНО!")
