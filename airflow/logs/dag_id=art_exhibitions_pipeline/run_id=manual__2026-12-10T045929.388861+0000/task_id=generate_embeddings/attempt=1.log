@@ -1,0 +1,158 @@
+[2026-12-10T05:00:21.625+0000] {local_task_job_runner.py:120} INFO - ::group::Pre task execution logs
+[2026-12-10T05:00:21.657+0000] {taskinstance.py:2073} INFO - Dependencies all met for dep_context=non-requeueable deps ti=<TaskInstance: art_exhibitions_pipeline.generate_embeddings manual__2026-12-10T04:59:29.388861+00:00 [queued]>
+[2026-12-10T05:00:21.668+0000] {taskinstance.py:2073} INFO - Dependencies all met for dep_context=requeueable deps ti=<TaskInstance: art_exhibitions_pipeline.generate_embeddings manual__2026-12-10T04:59:29.388861+00:00 [queued]>
+[2026-12-10T05:00:21.670+0000] {taskinstance.py:2303} INFO - Starting attempt 1 of 2
+[2026-12-10T05:00:21.686+0000] {taskinstance.py:2327} INFO - Executing <Task(BashOperator): generate_embeddings> on 2026-12-10 04:59:29.388861+00:00
+[2026-12-10T05:00:21.694+0000] {standard_task_runner.py:90} INFO - Running: ['***', 'tasks', 'run', 'art_exhibitions_pipeline', 'generate_embeddings', 'manual__2026-12-10T04:59:29.388861+00:00', '--job-id', '41', '--raw', '--subdir', 'DAGS_FOLDER/art_pipeline_dag.py', '--cfg-path', '/tmp/tmppobow3fo']
+[2026-12-10T05:00:21.696+0000] {standard_task_runner.py:91} INFO - Job 41: Subtask generate_embeddings
+[2026-12-10T05:00:21.701+0000] {logging_mixin.py:188} WARNING - /home/***/.local/lib/python3.12/site-packages/***/task/task_runner/standard_task_runner.py:61 DeprecationWarning: This process (pid=817) is multi-threaded, use of fork() may lead to deadlocks in the child.
+[2026-12-10T05:00:21.702+0000] {standard_task_runner.py:63} INFO - Started process 818 to run task
+[2026-12-10T05:00:21.742+0000] {task_command.py:426} INFO - Running <TaskInstance: art_exhibitions_pipeline.generate_embeddings manual__2026-12-10T04:59:29.388861+00:00 [running]> on host 09ed036f498c
+[2026-12-10T05:00:21.819+0000] {taskinstance.py:2644} INFO - Exporting env vars: AIRFLOW_CTX_DAG_OWNER='lvdmv' AIRFLOW_CTX_DAG_ID='art_exhibitions_pipeline' AIRFLOW_CTX_TASK_ID='generate_embeddings' AIRFLOW_CTX_EXECUTION_DATE='2026-12-10T04:59:29.388861+00:00' AIRFLOW_CTX_TRY_NUMBER='1' AIRFLOW_CTX_DAG_RUN_ID='manual__2026-12-10T04:59:29.388861+00:00'
+[2026-12-10T05:00:21.820+0000] {taskinstance.py:430} INFO - ::endgroup::
+[2026-12-10T05:00:21.834+0000] {subprocess.py:63} INFO - Tmp dir root location: /tmp
+[2026-12-10T05:00:21.836+0000] {subprocess.py:75} INFO - Running command: ['/usr/bin/bash', '-c', 'cd /opt/***/project && python -m src.generate_embeddings']
+[2026-12-10T05:00:21.848+0000] {subprocess.py:86} INFO - Output:
+[2026-12-10T05:00:32.704+0000] {subprocess.py:93} INFO - Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[2026-12-10T05:00:32.708+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:32.709+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:32.710+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:32.711+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:32.712+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:32.713+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:32.713+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:32.714+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:32.715+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:32.716+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:32.716+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:00:32.950+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:32.952+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:32.953+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:32.953+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:32.954+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:32.955+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:32.956+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:32.956+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:32.957+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:32.958+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:32.959+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:00:33.117+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:33.118+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:33.119+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:33.120+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:33.121+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:33.121+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:33.122+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:33.123+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:33.124+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:33.124+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:33.125+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:00:33.404+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:33.406+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:33.407+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:33.408+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:33.408+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:33.409+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:33.410+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:33.410+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:33.411+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:33.412+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:33.413+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:00:33.996+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:33.998+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:33.998+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:34.000+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:34.000+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:34.001+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:34.002+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:34.002+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:34.003+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:34.004+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:34.004+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:00:34.226+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:00:34.227+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:00:34.228+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:00:34.229+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:00:34.230+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:00:34.230+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:00:34.231+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:00:34.232+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:00:34.232+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:00:34.233+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:00:34.234+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:04:56.917+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:04:56.918+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:04:56.919+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:04:56.920+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:04:56.921+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:04:56.921+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:04:56.922+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:04:56.923+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:04:56.924+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:04:56.924+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:04:56.925+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:04:57.063+0000] {subprocess.py:93} INFO - Загрузка модели: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2...
+[2026-12-10T05:04:57.192+0000] {subprocess.py:93} INFO - Loading weights:   0%|          | 0/199 [00:00<?, ?it/s]Loading weights:  66%|██████▋   | 132/199 [00:00<00:00, 1316.09it/s]Loading weights: 100%|██████████| 199/199 [00:00<00:00, 1555.66it/s]
+[2026-12-10T05:04:57.985+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:04:57.986+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:04:57.987+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:04:57.988+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:04:57.989+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:04:57.990+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:04:57.991+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:04:57.991+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:04:57.992+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:04:57.993+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:04:57.993+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:04:58.562+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:04:58.563+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:04:58.564+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:04:58.564+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:04:58.565+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:04:58.566+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:04:58.567+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:04:58.568+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:04:58.568+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:04:58.569+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:04:58.570+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:05:04.821+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:05:04.822+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:05:04.823+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:05:04.824+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:05:04.825+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:05:04.826+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:05:04.827+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:05:04.828+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:05:04.828+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:05:04.829+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:05:04.830+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:05:05.396+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:05:05.397+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:05:05.398+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:05:05.399+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:05:05.400+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:05:05.400+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:05:05.401+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:05:05.402+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:05:05.403+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:05:05.403+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:05:05.404+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:05:06.950+0000] {subprocess.py:93} INFO - Exception ignored in: <function BaseFileLock.__del__ at 0x77ab21893ce0>
+[2026-12-10T05:05:06.951+0000] {subprocess.py:93} INFO - Traceback (most recent call last):
+[2026-12-10T05:05:06.952+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 327, in __del__
+[2026-12-10T05:05:06.953+0000] {subprocess.py:93} INFO -     self.release(force=True)
+[2026-12-10T05:05:06.954+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 288, in release
+[2026-12-10T05:05:06.955+0000] {subprocess.py:93} INFO -     if self.is_locked:
+[2026-12-10T05:05:06.956+0000] {subprocess.py:93} INFO -        ^^^^^^^^^^^^^^
+[2026-12-10T05:05:06.957+0000] {subprocess.py:93} INFO -   File "/home/***/.local/lib/python3.12/site-packages/filelock/_api.py", line 197, in is_locked
+[2026-12-10T05:05:06.957+0000] {subprocess.py:93} INFO -     return self._context.lock_file_fd is not None
+[2026-12-10T05:05:06.958+0000] {subprocess.py:93} INFO -            ^^^^^^^^^^^^^
+[2026-12-10T05:05:06.959+0000] {subprocess.py:93} INFO - AttributeError: 'UnixFileLock' object has no attribute '_context'
+[2026-12-10T05:05:07.005+0000] {subprocess.py:93} INFO - Генерация эмбеддингов для 0 событий...
+[2026-12-10T05:05:07.006+0000] {subprocess.py:93} INFO - Эмбеддинги сохранены в pgvector.
+[2026-12-10T05:05:08.562+0000] {subprocess.py:97} INFO - Command exited with return code 0
+[2026-12-10T05:05:08.563+0000] {taskinstance.py:441} INFO - ::group::Post task execution logs
+[2026-12-10T05:05:08.590+0000] {taskinstance.py:1205} INFO - Marking task as SUCCESS. dag_id=art_exhibitions_pipeline, task_id=generate_embeddings, execution_date=20261210T045929, start_date=20261210T050021, end_date=20261210T050508
+[2026-12-10T05:05:08.634+0000] {local_task_job_runner.py:240} INFO - Task exited with return code 0
+[2026-12-10T05:05:08.650+0000] {taskinstance.py:3482} INFO - 0 downstream tasks scheduled from follow-on schedule check
+[2026-12-10T05:05:08.654+0000] {local_task_job_runner.py:222} INFO - ::endgroup::

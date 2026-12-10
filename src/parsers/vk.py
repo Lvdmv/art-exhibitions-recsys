@@ -47,7 +47,7 @@ def extract_date(text: str):
 
 def get_latest_post_date(domain: str):
     """Возвращает дату самого свежего поста для данного сообщества."""
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         result = conn.execute(text("""
             SELECT MAX(published_at) 
             FROM events 

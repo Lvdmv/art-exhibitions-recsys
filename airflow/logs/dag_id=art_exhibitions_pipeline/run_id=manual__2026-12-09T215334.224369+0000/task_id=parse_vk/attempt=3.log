@@ -1,0 +1,68 @@
+[2026-12-09T22:07:26.584+0000] {local_task_job_runner.py:120} INFO - ::group::Pre task execution logs
+[2026-12-09T22:07:26.614+0000] {taskinstance.py:2073} INFO - Dependencies all met for dep_context=non-requeueable deps ti=<TaskInstance: art_exhibitions_pipeline.parse_vk manual__2026-12-09T21:53:34.224369+00:00 [queued]>
+[2026-12-09T22:07:26.624+0000] {taskinstance.py:2073} INFO - Dependencies all met for dep_context=requeueable deps ti=<TaskInstance: art_exhibitions_pipeline.parse_vk manual__2026-12-09T21:53:34.224369+00:00 [queued]>
+[2026-12-09T22:07:26.626+0000] {taskinstance.py:2303} INFO - Starting attempt 3 of 4
+[2026-12-09T22:07:26.639+0000] {taskinstance.py:2327} INFO - Executing <Task(BashOperator): parse_vk> on 2026-12-09 21:53:34.224369+00:00
+[2026-12-09T22:07:26.647+0000] {standard_task_runner.py:90} INFO - Running: ['***', 'tasks', 'run', 'art_exhibitions_pipeline', 'parse_vk', 'manual__2026-12-09T21:53:34.224369+00:00', '--job-id', '12', '--raw', '--subdir', 'DAGS_FOLDER/art_pipeline_dag.py', '--cfg-path', '/tmp/tmpzz5ah3md']
+[2026-12-09T22:07:26.649+0000] {logging_mixin.py:188} WARNING - /home/***/.local/lib/python3.12/site-packages/***/task/task_runner/standard_task_runner.py:61 DeprecationWarning: This process (pid=522) is multi-threaded, use of fork() may lead to deadlocks in the child.
+[2026-12-09T22:07:26.649+0000] {standard_task_runner.py:91} INFO - Job 12: Subtask parse_vk
+[2026-12-09T22:07:26.650+0000] {standard_task_runner.py:63} INFO - Started process 523 to run task
+[2026-12-09T22:07:26.697+0000] {task_command.py:426} INFO - Running <TaskInstance: art_exhibitions_pipeline.parse_vk manual__2026-12-09T21:53:34.224369+00:00 [running]> on host 170de2089b27
+[2026-12-09T22:07:26.777+0000] {taskinstance.py:2644} INFO - Exporting env vars: AIRFLOW_CTX_DAG_OWNER='lvdmv' AIRFLOW_CTX_DAG_ID='art_exhibitions_pipeline' AIRFLOW_CTX_TASK_ID='parse_vk' AIRFLOW_CTX_EXECUTION_DATE='2026-12-09T21:53:34.224369+00:00' AIRFLOW_CTX_TRY_NUMBER='3' AIRFLOW_CTX_DAG_RUN_ID='manual__2026-12-09T21:53:34.224369+00:00'
+[2026-12-09T22:07:26.779+0000] {taskinstance.py:430} INFO - ::endgroup::
+[2026-12-09T22:07:26.792+0000] {subprocess.py:63} INFO - Tmp dir root location: /tmp
+[2026-12-09T22:07:26.795+0000] {subprocess.py:75} INFO - Running command: ['/usr/bin/bash', '-c', 'cd /opt/***/project && python -m src.parsers.vk']
+[2026-12-09T22:07:26.807+0000] {subprocess.py:86} INFO - Output:
+[2026-12-09T22:08:06.107+0000] {subprocess.py:93} INFO - erarta: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.109+0000] {subprocess.py:93} INFO - erarta (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.109+0000] {subprocess.py:93} INFO - ✅ erarta: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.110+0000] {subprocess.py:93} INFO - garagemca: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.111+0000] {subprocess.py:93} INFO - garagemca (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.112+0000] {subprocess.py:93} INFO - ✅ garagemca: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.112+0000] {subprocess.py:93} INFO - mmoma_art: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.113+0000] {subprocess.py:93} INFO - mmoma_art (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.114+0000] {subprocess.py:93} INFO - ✅ mmoma_art: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.115+0000] {subprocess.py:93} INFO - winzavod.artcenter: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.115+0000] {subprocess.py:93} INFO - winzavod.artcenter (offset=0): сохранено 1 постов
+[2026-12-09T22:08:06.116+0000] {subprocess.py:93} INFO - ✅ winzavod.artcenter: всего сохранено 1 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.117+0000] {subprocess.py:93} INFO - mythgallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.117+0000] {subprocess.py:93} INFO - mythgallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.118+0000] {subprocess.py:93} INFO - ✅ mythgallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.119+0000] {subprocess.py:93} INFO - [API ERROR] trianglegallery: Access denied: wall is disabled
+[2026-12-09T22:08:06.120+0000] {subprocess.py:93} INFO - ✅ trianglegallery: всего сохранено 0 постов за 1 страниц(ы)
+[2026-12-09T22:08:06.120+0000] {subprocess.py:93} INFO - annanovagallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.121+0000] {subprocess.py:93} INFO - annanovagallery (offset=0): сохранено 1 постов
+[2026-12-09T22:08:06.122+0000] {subprocess.py:93} INFO - ✅ annanovagallery: всего сохранено 1 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.122+0000] {subprocess.py:93} INFO - kuryokhincenter: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.123+0000] {subprocess.py:93} INFO - kuryokhincenter (offset=0): сохранено 1 постов
+[2026-12-09T22:08:06.124+0000] {subprocess.py:93} INFO - ✅ kuryokhincenter: всего сохранено 1 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.124+0000] {subprocess.py:93} INFO - gisichgallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.125+0000] {subprocess.py:93} INFO - gisichgallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.126+0000] {subprocess.py:93} INFO - ✅ gisichgallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.126+0000] {subprocess.py:93} INFO - cpx.art.gallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.127+0000] {subprocess.py:93} INFO - cpx.art.gallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.128+0000] {subprocess.py:93} INFO - ✅ cpx.art.gallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.128+0000] {subprocess.py:93} INFO - gallery_573: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.129+0000] {subprocess.py:93} INFO - gallery_573 (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.130+0000] {subprocess.py:93} INFO - ✅ gallery_573: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.130+0000] {subprocess.py:93} INFO - didi_art_gallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.131+0000] {subprocess.py:93} INFO - didi_art_gallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.132+0000] {subprocess.py:93} INFO - ✅ didi_art_gallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.132+0000] {subprocess.py:93} INFO - rosphoto.museum: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.133+0000] {subprocess.py:93} INFO - rosphoto.museum (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.133+0000] {subprocess.py:93} INFO - ✅ rosphoto.museum: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.134+0000] {subprocess.py:93} INFO - saray_gallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.135+0000] {subprocess.py:93} INFO - saray_gallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.135+0000] {subprocess.py:93} INFO - ✅ saray_gallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.136+0000] {subprocess.py:93} INFO - boreyartcentr: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.137+0000] {subprocess.py:93} INFO - boreyartcentr (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.137+0000] {subprocess.py:93} INFO - ✅ boreyartcentr: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.138+0000] {subprocess.py:93} INFO - arts_square_gallery: дошли до старых постов (останавливаемся)
+[2026-12-09T22:08:06.139+0000] {subprocess.py:93} INFO - arts_square_gallery (offset=0): сохранено 0 постов
+[2026-12-09T22:08:06.139+0000] {subprocess.py:93} INFO - ✅ arts_square_gallery: всего сохранено 0 постов за 2 страниц(ы)
+[2026-12-09T22:08:06.152+0000] {subprocess.py:97} INFO - Command exited with return code 0
+[2026-12-09T22:08:06.154+0000] {taskinstance.py:441} INFO - ::group::Post task execution logs
+[2026-12-09T22:08:06.177+0000] {taskinstance.py:1205} INFO - Marking task as SUCCESS. dag_id=art_exhibitions_pipeline, task_id=parse_vk, execution_date=20261209T215334, start_date=20261209T220726, end_date=20261209T220806
+[2026-12-09T22:08:06.222+0000] {local_task_job_runner.py:240} INFO - Task exited with return code 0
+[2026-12-09T22:08:06.246+0000] {taskinstance.py:3482} INFO - 1 downstream tasks scheduled from follow-on schedule check
+[2026-12-09T22:08:06.251+0000] {local_task_job_runner.py:222} INFO - ::endgroup::
