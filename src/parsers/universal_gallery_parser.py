@@ -12,7 +12,7 @@ HEADERS = {
 
 def is_url_exists(url: str) -> bool:
     """Проверяет, есть ли уже такая ссылка в базе."""
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         result = conn.execute(
             text("SELECT 1 FROM events WHERE source_id = :url LIMIT 1"),
             {"url": url}

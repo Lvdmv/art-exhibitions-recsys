@@ -7,7 +7,7 @@ from config import DISLIKE_WEIGHT
 
 def get_vectors_by_status(status):
     """Достает векторы из базы по статусу."""
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         rows = conn.execute(
             text("SELECT embedding FROM events WHERE expert_status = :status AND embedding IS NOT NULL"),
             {"status": status}
@@ -50,7 +50,7 @@ def get_next_recommendations(limit=5):
     """Возвращает топ-N выставок, наиболее близких к вашему профилю."""
     profile = calculate_user_profile()
 
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         if profile is None:
             # Если лайков еще нет, показываем просто случайные (или новые)
             query = text("""
@@ -103,12 +103,11 @@ def interactive_marking():
 
         status = 'liked' if ans == 'y' else 'skipped'
         if ans in ['y', 'n']:
-            with engine.connect() as conn:
+            with engine.begin() as conn:
                 conn.execute(
                     text("UPDATE events SET expert_status = :status WHERE id = :id"),
                     {"status": status, "id": event["id"]}
                 )
-                conn.commit()
             print(f"{'Добавлено в избранное' if status == 'liked' else 'Пропущено'}")
 
 

@@ -39,7 +39,6 @@ def generate():
 
         with engine.connect() as conn:
             conn.execute(text("UPDATE events SET embedding = :vec WHERE id = :id"), {"vec": vec, "id": row["id"]})
-            conn.commit()
     print("Эмбеддинги сохранены в pgvector.")
 
 

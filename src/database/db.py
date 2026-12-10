@@ -22,9 +22,8 @@ def init_db():
         with open(schema_path, "r", encoding="utf-8") as f:
             sql = f.read()
 
-        with engine.connect() as conn:
+        with engine.begin() as conn:
             conn.execute(text(sql))
-            conn.commit()
         print("База данных успешно инициализирована (таблица events создана).")
     except SQLAlchemyError as e:
         print(f"Ошибка при инициализации БД: {e}")
@@ -46,8 +45,7 @@ def insert_event(event: dict):
             image_url = EXCLUDED.image_url;
     """)
     try:
-        with engine.connect() as conn:
+        with engine.begin() as conn:
             conn.execute(query, event)
-            conn.commit()
     except SQLAlchemyError as e:
         print(f"Ошибка при вставке события: {e}")

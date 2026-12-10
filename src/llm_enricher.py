@@ -64,7 +64,7 @@ def parse_date(date_str):
 
 def enrich_with_llm():
     # Берем события, где есть текст, но нет дат (или они мусорные)
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         rows = conn.execute(text("""
             SELECT id, title, raw_text 
             FROM events 

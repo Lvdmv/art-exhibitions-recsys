@@ -3,7 +3,7 @@ from src.database.db import engine
 
 
 def filter_events():
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         # 1. Маркеры навигации (мусорные слова)
         junk_keywords = [
             "купить билет", "аудиогид", "смотреть все", "циклы выставок",
@@ -41,10 +41,9 @@ def filter_events():
         result = conn.execute(delete_query).rowcount
         print(f"🗑Удалено {result} записей без маркеров событий.")
 
-        conn.commit()
 
     # 4. Проверяем, сколько осталось
-    with engine.connect() as conn:
+    with engine.begin() as conn:
         total = conn.execute(text("SELECT COUNT(*) FROM events")).scalar()
         print(f"Осталось {total} записей для LLM-обработки.")
 
