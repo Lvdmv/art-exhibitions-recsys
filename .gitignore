@@ -32,7 +32,21 @@ data/
 
 .vkbottle/
 
+# Airflow: логи прогонов генерируются локально
+airflow/logs/
+*.log
 
+# ML-артефакты: пересоздаются train_ranker.py
+catboost_info/
+ranker_model.pkl
+*.pkl
 
+# Локальные заметки (не для публичного репозитория)
+AGENTS.md
+AUDIT_REPORT.md
 
-
+# Системный мусор
+.DS_Store
+Thumbs.db
+*.bak
+*.tmp
