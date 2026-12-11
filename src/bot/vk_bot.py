@@ -12,7 +12,7 @@ from vkbottle import Keyboard, KeyboardButtonColor, Text, PhotoMessageUploader
 from sqlalchemy import text
 
 from src.database.db import engine
-from src.smart_ranker import get_next_recommendations
+from src.smart_ranker import get_labeling_queue, count_progress, LABELING_TARGET
 
 load_dotenv()
 TOKEN = os.getenv("VK_GROUP_TOKEN")
@@ -23,8 +23,11 @@ bot = Bot(token=TOKEN)
 photo_uploader = PhotoMessageUploader(bot.api)
 
 # --- Состояние ---
-# peer_id -> {"queue": [...], "index": int, "lock": asyncio.Lock}
+# peer_id -> {"queue": [...], "index": int, "lock": asyncio.Lock, "seen": set}
 user_state: dict[int, dict] = {}
+
+# Сколько карточек загружаем за раз (раньше было 5 -> бот зацикливался)
+QUEUE_BATCH = 50
 
 # Дедупликация входящих: peer_id -> {message_id: timestamp}
 _processed_messages: dict[int, dict[int, float]] = defaultdict(dict)
@@ -59,7 +62,13 @@ def _is_duplicate(message: Message) -> bool:
 def _get_state(peer_id: int) -> dict:
     state = user_state.get(peer_id)
     if state is None:
-        state = {"queue": [], "index": 0, "lock": asyncio.Lock()}
+        state = {
+            "queue": [],
+            "index": 0,
+            "lock": asyncio.Lock(),
+            # id всех карточек, показанных в этой сессии: без повторов
+            "seen": set(),
+        }
         user_state[peer_id] = state
     return state
 
@@ -86,16 +95,42 @@ async def upload_photo(peer_id: int, image_url: str) -> str | None:
 async def _load_more(peer_id: int) -> bool:
     """Догружает очередь. Возвращает True, если что-то добавилось."""
     state = _get_state(peer_id)
-    recs = get_next_recommendations(limit=5)
-    if not recs:
-        return False
-    # отфильтруем те, что уже в очереди (на всякий случай)
-    existing_ids = {e["id"] for e in state["queue"]}
-    recs = [r for r in recs if r["id"] not in existing_ids]
+    exclude = set(state["seen"]) | {e["id"] for e in state["queue"]}
+    recs = get_labeling_queue(limit=QUEUE_BATCH, exclude_ids=exclude)
     if not recs:
         return False
     state["queue"].extend(recs)
+    state["seen"].update(r["id"] for r in recs)
     return True
+
+
+def format_event(event, progress) -> str:
+    """Текст карточки: что оценивает эксперт + прогресс разметки."""
+    parts = [event["title"], ""]
+    if event.get("category"):
+        parts.append(f"Категория: {event['category']}")
+    if event.get("city"):
+        parts.append(f"Город: {event['city']}")
+    if event.get("start_date"):
+        parts.append(f"Начало: {str(event['start_date']).split(' ')[0]}")
+    if event.get("end_date"):
+        parts.append(f"Окончание: {str(event['end_date']).split(' ')[0]}")
+
+    summary = event.get("summary")
+    if summary:
+        parts.append("")
+        parts.append(" ".join(str(summary).split())[:300])
+
+    parts.append("")
+    parts.append(f"Ссылка: {event['url']}")
+    parts.append("")
+    parts.append(
+        f"{'Актуально сейчас' if event.get('in_pool') else 'Архив'}"
+        f" · размечено {progress['labeled']}/{LABELING_TARGET}"
+        f" (в актуальном пуле {progress['pool_labeled']}/{progress['pool_total']})"
+        f" · всего в базе {progress['total']}"
+    )
+    return "\n".join(parts)
 
 
 async def send_current_event(peer_id: int) -> None:
@@ -104,43 +139,20 @@ async def send_current_event(peer_id: int) -> None:
     async with state["lock"]:
         # если очередь пуста или индекс вышел за пределы — догружаем
         if state["index"] >= len(state["queue"]):
-            # сброс: всё, что показано, уже вне очереди
-            if state["index"] >= len(state["queue"]):
-                state["queue"] = []
-                state["index"] = 0
+            state["queue"] = []
+            state["index"] = 0
             if not await _load_more(peer_id):
                 await bot.api.messages.send(
                     peer_id=peer_id,
-                    message="🎉 Все выставки оценены! Ты молодец.",
+                    message="Карточки для разметки закончились. "
+                    "Напиши /start, чтобы продолжить.",
                     random_id=_rand_id(),
                 )
                 return
 
-        # на случай, если после _load_more всё ещё пусто
-        if state["index"] >= len(state["queue"]):
-            await bot.api.messages.send(
-                peer_id=peer_id,
-                message="🎉 Все выставки оценены! Ты молодец.",
-                random_id=_rand_id(),
-            )
-            return
-
         event = state["queue"][state["index"]]
         event_id = event["id"]
-        title = event["title"]
-        url = event["url"]
-        category = event.get("category")
-        city = event.get("city")
-        start_date = event.get("start_date")
-
-        text_content = f"{title}\n\n"
-        if category:
-            text_content += f"Категория: {category}\n"
-        if city:
-            text_content += f"Город: {city}\n"
-        if start_date:
-            text_content += f"Дата: {str(start_date).split(' ')[0]}\n"
-        text_content += f"\nСсылка: {url}"
+        text_content = format_event(event, count_progress())
 
         keyboard = Keyboard(one_time=False, inline=False)
         keyboard.add(
@@ -185,15 +197,16 @@ def _payload_of(message: Message) -> dict:
     return {}
 
 
-async def _mark_event(event_id: int, status: str) -> bool:
-    """Идемпотентная отметка. True — если статус реально изменился."""
+async def _mark_event(event_id: int, status: str, user_id: int | None = None) -> bool:
+    """Ставит/меняет метку эксперта. True — если запись существует."""
     with engine.begin() as conn:
         res = conn.execute(
             text(
-                "UPDATE events SET expert_status = :s "
-                "WHERE id = :id AND (expert_status IS NULL OR expert_status = '')"
+                "UPDATE events SET expert_status = :s, "
+                "labeled_at = CURRENT_TIMESTAMP, labeled_by = :by "
+                "WHERE id = :id"
             ),
-            {"s": status, "id": event_id},
+            {"s": status, "id": event_id, "by": user_id},
         )
         return res.rowcount > 0
 
@@ -213,8 +226,12 @@ async def start_handler(message: Message):
         return
     keyboard = Keyboard(one_time=False, inline=False)
     keyboard.add(Text("🚀 Начать"), color=KeyboardButtonColor.PRIMARY)
+    progress = count_progress()
     await message.answer(
-        "Привет! Нажми на кнопку «🚀 Начать», чтобы получить рекомендации.",
+        "Привет! Это инструмент разметки выставок: ставь 👍 или 👎, "
+        "а «➡️ Следующая» — если не хочешь оценивать.\n\n"
+        f"Размечено {progress['labeled']}/{LABELING_TARGET}, "
+        f"в актуальном пуле {progress['pool_labeled']}/{progress['pool_total']}.",
         keyboard=keyboard.get_json(),
         random_id=_rand_id(),
     )
@@ -234,7 +251,7 @@ async def start_button_handler(message: Message):
             state["index"] = 0
             already_running = False
     if already_running:
-        await message.answer("Рекомендации уже идут выше 👆", random_id=_rand_id())
+        await message.answer("Разметка уже идёт выше 👆", random_id=_rand_id())
         return
     await send_current_event(message.peer_id)
 
@@ -263,12 +280,12 @@ async def like_button_handler(message: Message):
         await message.answer("Это уже не актуально 🙂", random_id=_rand_id())
         return
 
-    changed = await _mark_event(event_id, "liked")
+    changed = await _mark_event(event_id, "liked", message.from_id)
     if not changed:
-        await message.answer("Уже оценено ранее ✅", random_id=_rand_id())
+        await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("🔥 Добавлено в избранное!", random_id=_rand_id())
+    await message.answer("👍 Лайк сохранён", random_id=_rand_id())
     await _advance_and_send(message.peer_id)
 
 
@@ -294,12 +311,12 @@ async def skip_button_handler(message: Message):
         await message.answer("Это уже не актуально 🙂", random_id=_rand_id())
         return
 
-    changed = await _mark_event(event_id, "skipped")
+    changed = await _mark_event(event_id, "skipped", message.from_id)
     if not changed:
-        await message.answer("Уже оценено ранее ✅", random_id=_rand_id())
+        await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("❌ Пропущено.", random_id=_rand_id())
+    await message.answer("👎 Пропуск сохранён", random_id=_rand_id())
     await _advance_and_send(message.peer_id)
 
 
@@ -330,11 +347,11 @@ async def fallback_text_handler(message: Message):
         if current is None:
             await message.answer("Нечего лайкать 🙂", random_id=_rand_id())
             return
-        changed = await _mark_event(current["id"], "liked")
+        changed = await _mark_event(current["id"], "liked", message.from_id)
         if not changed:
-            await message.answer("Уже оценено ранее ✅", random_id=_rand_id())
+            await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("🔥 Добавлено в избранное!", random_id=_rand_id())
+        await message.answer("👍 Лайк сохранён", random_id=_rand_id())
         await _advance_and_send(message.peer_id)
         return
 
@@ -342,11 +359,11 @@ async def fallback_text_handler(message: Message):
         if current is None:
             await message.answer("Нечего пропускать 🙂", random_id=_rand_id())
             return
-        changed = await _mark_event(current["id"], "skipped")
+        changed = await _mark_event(current["id"], "skipped", message.from_id)
         if not changed:
-            await message.answer("Уже оценено ранее ✅", random_id=_rand_id())
+            await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("❌ Пропущено.", random_id=_rand_id())
+        await message.answer("👎 Пропуск сохранён", random_id=_rand_id())
         await _advance_and_send(message.peer_id)
         return
 
