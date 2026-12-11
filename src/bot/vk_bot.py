@@ -38,6 +38,30 @@ def _rand_id() -> int:
     return random.randint(1, 2**31 - 1)
 
 
+# URL картинки -> готовый attachment ("photo-123_456"), чтобы не грузить дважды
+_photo_cache: dict[str, str] = {}
+
+
+def _prepare_photo(data: bytes, content_type: str = "") -> tuple[bytes, str]:
+    """Приводит картинку к JPEG (макс. 1280 px).
+
+    VK не всегда принимает webp и файлы на 2-3 МБ: конвертация решает оба случая.
+    Если Pillow не справился — возвращаем исходные байты.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img = img.convert("RGB")
+            img.thumbnail((1280, 1280))
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=85)
+            return buffer.getvalue(), "photo.jpg"
+    except Exception as e:
+        print(f"Pillow не обработал картинку ({content_type}, {len(data)} байт): {e}")
+        return data, "photo.jpg"
+
+
 def _cleanup_processed(peer_id: int) -> None:
     now = time.time()
     bucket = _processed_messages.get(peer_id)
@@ -74,21 +98,34 @@ def _get_state(peer_id: int) -> dict:
 
 
 async def upload_photo(peer_id: int, image_url: str) -> str | None:
+    """Скачивает картинку, приводит к JPEG и загружает в сообщения VK.
+
+    Кэш по URL: одна и та же картинка не грузится повторно для каждой карточки.
+    """
     if not image_url:
         return None
+    cached = _photo_cache.get(image_url)
+    if cached:
+        return cached
+
     try:
         headers = {"User-Agent": "Mozilla/5.0"}
         async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+            async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
                 if resp.status != 200:
+                    print(f"Картинка недоступна: HTTP {resp.status} {image_url}")
                     return None
+                content_type = resp.headers.get("Content-Type", "")
                 photo_data = await resp.read()
 
-        photo_io = io.BytesIO(photo_data)
-        photo_io.name = "photo.jpg"  # <-- ДОБАВИТЬ ЭТУ СТРОКУ
-        return await photo_uploader.upload(file_source=photo_io, peer_id=peer_id)
+        data, filename = _prepare_photo(photo_data, content_type)
+        photo_io = io.BytesIO(data)
+        photo_io.name = filename
+        attachment = await photo_uploader.upload(file_source=photo_io, peer_id=peer_id)
+        _photo_cache[image_url] = attachment
+        return attachment
     except Exception as e:
-        print(f"Ошибка загрузки картинки: {e}")
+        print(f"Ошибка загрузки картинки [{type(e).__name__}]: {e} | url={image_url}")
         return None
 
 
@@ -181,6 +218,18 @@ async def send_current_event(peer_id: int) -> None:
         if attachment:
             kwargs["attachment"] = attachment
         await bot.api.messages.send(**kwargs)
+
+
+async def _test_photo(peer_id: int) -> None:
+    """Диагностика: скачать и загрузить картинку первой карточки в указанный peer_id."""
+    for event in get_labeling_queue(limit=5):
+        if not event.get("image_url"):
+            continue
+        print(f"Карточка id={event['id']}: {event['image_url']}")
+        attachment = await upload_photo(peer_id, event["image_url"])
+        print("attachment:", attachment or "НЕ ПОЛУЧИЛОСЬ (см. сообщение выше)")
+        return
+    print("В очереди нет карточек с картинкой")
 
 
 def _payload_of(message: Message) -> dict:
@@ -373,5 +422,13 @@ async def fallback_text_handler(message: Message):
 
 
 if __name__ == "__main__":
-    print("🚀 VK Бот запущен...")
-    bot.run_forever()
+    import sys
+
+    if "--test-photo" in sys.argv:
+        if len(sys.argv) > 2:
+            asyncio.run(_test_photo(int(sys.argv[2])))
+        else:
+            print("Использование: python -m src.bot.vk_bot --test-photo <peer_id>")
+    else:
+        print("🚀 VK Бот запущен...")
+        bot.run_forever()
