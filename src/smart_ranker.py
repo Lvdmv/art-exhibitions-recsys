@@ -4,7 +4,6 @@ from sqlalchemy import text
 from src.database.db import engine
 from config import DISLIKE_WEIGHT
 
-
 def get_vectors_by_status(status):
     """Достает векторы из базы по статусу."""
     with engine.begin() as conn:
@@ -67,9 +66,7 @@ def get_next_recommendations(limit=5):
                             FROM events
                             WHERE expert_status IS NULL 
                               AND embedding IS NOT NULL
-                              AND (end_date IS NULL OR end_date >= CURRENT_DATE)
                               AND (summary IS NOT NULL OR category IS NOT NULL)
-                              AND (end_date IS NULL OR end_date >= CURRENT_DATE)
                             ORDER BY embedding <=> CAST(:profile AS vector)
                             LIMIT :limit;
                         """)
