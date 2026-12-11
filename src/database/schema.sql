@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (18 колонок).
+-- Соответствует фактической структуре таблицы events в рабочей БД (20 колонок).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -23,12 +23,18 @@ CREATE TABLE IF NOT EXISTS events (
     summary       TEXT,
     image_url     TEXT,
     published_at  TIMESTAMP,
+    -- разметка эксперта: когда и кем поставлена метка
+    labeled_at    TIMESTAMP,
+    labeled_by    BIGINT,
     CONSTRAINT events_source_source_id_key UNIQUE (source, source_id)
 );
 
 -- Служебные индексы (используются фильтрами пайплайна и API).
 CREATE INDEX IF NOT EXISTS idx_events_city ON events (city);
 CREATE INDEX IF NOT EXISTS idx_events_start_date ON events (start_date);
+
+-- Быстрый отбор неразмеченных записей для инструмента разметки (VK-бот).
+CREATE INDEX IF NOT EXISTS idx_events_expert_status ON events (expert_status);
 
 -- HNSW-индекс для косинусного поиска по эмбеддингам (pgvector >= 0.5).
 -- Размерность vector(384) должна совпадать с config.EMBEDDING_DIM
