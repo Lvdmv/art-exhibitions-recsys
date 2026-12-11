@@ -4,6 +4,7 @@ from sqlalchemy import text
 from src.database.db import engine
 from datetime import datetime
 import config
+from src.utils import validate_dates
 
 def extract_with_llm(raw_text: str):
     """Просит локальную модель извлечь данные и вернуть JSON."""
@@ -15,8 +16,8 @@ def extract_with_llm(raw_text: str):
             Ты — опытный арт-критик и куратор. Твоя задача — проанализировать текст и сделать из него краткую, ёмкую карточку выставки.
 
             Если это анонс культурного события (выставка, лекция, перформанс), извлеки:
-            1. Название (title) — сделай его чистым и коротким (до 100 символов). Если в тексте есть кавычки, оставь название в них.
-            2. Краткое описание (summary) — напиши 1-2 предложения, которые объясняют СУТЬ события (о чём оно, какие темы поднимает, какие художники участвуют). НЕ ПЕРЕПИСЫВАЙ текст поста, а СФОРМУЛИРУЙ его кратко. Пиши ТОЛЬКО на русском языке, без английских слов.
+            1. Краткое описание (summary) — напиши 1-2 предложения, которые объясняют СУТЬ события (о чём оно, какие темы поднимает, какие художники участвуют). НЕ ПЕРЕПИСЫВАЙ текст поста, а СФОРМУЛИРУЙ его кратко. Пиши ТОЛЬКО на русском языке, без английских слов.
+            2. Название (title) — на основе summary сделай короткий (до 70 символов) и привлекательный заголовок. Если это выставка, укажи её название в кавычках. НЕ КОПИРУЙ первую строку поста и НЕ ПОВТОРЯЙ summary.
             3. Дату начала в формате YYYY-MM-DD (start_date).
             4. Дату окончания в формате YYYY-MM-DD (end_date).
             5. Город (city) — если можешь определить (например, Эрарта — Санкт-Петербург, Гараж — Москва). Если не знаешь, оставь пустую строку.
@@ -25,11 +26,11 @@ def extract_with_llm(raw_text: str):
 
             ВАЖНО: 
             - Весь ответ должен быть строго на РУССКОМ языке.
-            - Если в тексте есть английские слова (например, "organize", "art", "zin"), переведи их на русский или замени на аналоги.
             - В поле "summary" не должно быть повторов названия (title).
+            - В поле "title" не должно быть повторов summary.
             - Если это просто новость, реклама или меню (а не событие), верни пустой JSON {{}}.
             - Верни ТОЛЬКО валидный JSON, без лишних слов.
-            - Отвечай ТОЛЬКО на русском. Запрещено использовать любые другие языки (английский, китайский и т.д.).
+            - Отвечай ТОЛЬКО на русском.
 
             Текст:
             {raw_text}
@@ -66,8 +67,8 @@ def enrich_with_llm():
     # Берем события, где есть текст, но нет дат (или они мусорные)
     with engine.begin() as conn:
         rows = conn.execute(text("""
-            SELECT id, title, raw_text 
-            FROM events 
+            SELECT id, title, raw_text, published_at
+            FROM events
             WHERE raw_text IS NOT NULL 
               --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
               AND (summary IS NULL OR category IS NULL)
@@ -85,7 +86,7 @@ def enrich_with_llm():
         print(f"Обрабатываем ID {event_id}: {title[:40]}...")
 
         # ОБРЕЗАЕМ ТЕКСТ ДО 1000 СИМВОЛОВ (чтобы ускорить LLM)
-        raw_text_short = raw_text[:1000] if raw_text else ""
+        raw_text_short = raw_text[:300] if raw_text else ""
 
         # Отправляем в модель
         extracted = extract_with_llm(raw_text_short)
@@ -103,6 +104,9 @@ def enrich_with_llm():
         # Очищаем пустые строки и невалидные значения (превращаем их в None)
         start_val = parse_date(extracted.get("start_date"))
         end_val = parse_date(extracted.get("end_date"))
+        start_val, end_val = validate_dates(
+            start_val, end_val, row["published_at"]
+        )
 
         # Адрес и город просто проверяем на пустоту
         addr_val = extracted.get("address")
@@ -125,7 +129,8 @@ def enrich_with_llm():
         with engine.begin() as conn:
             conn.execute(text("""
                         UPDATE events 
-                        SET start_date = :start_date,
+                        SET title = :title,
+                            start_date = :start_date,
                             end_date = :end_date,
                             address = :address,
                             city = :city,
@@ -133,6 +138,7 @@ def enrich_with_llm():
                             category = :category
                         WHERE id = :id
                     """), {
+                "title": extracted.get("title"),
                 "start_date": start_val,
                 "end_date": end_val,
                 "address": addr_val,

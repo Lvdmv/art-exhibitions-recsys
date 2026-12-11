@@ -6,6 +6,7 @@ from datetime import datetime
 from dotenv import load_dotenv
 from sqlalchemy import text
 from src.database.db import insert_event, engine
+from src.utils import validate_dates
 
 load_dotenv()
 
@@ -31,6 +32,22 @@ GROUPS = [
     ,"saray_gallery"
     ,"boreyartcentr"
     ,"arts_square_gallery"
+    ,"art_exhibitions_spb"
+    ,"spb_avangard"
+    ,"kolhui_svinoe"
+    ,"kgallery_saintp"
+    ,"spb_academy_fine_arts"
+    ,"molbertgallery2010"
+    ,"colorslifegallery"
+    ,"nonmuseum"
+    ,"artgalleryspb"
+    ,"artmuzaspb"
+    ,"artgallery1445"
+    ,"club_artlife"
+    ,"art_mansarda_hud"
+    ,"acinspb"
+    ,"chemiakin_centre"
+
 ]
 
 DATE_RE = re.compile(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})")
@@ -124,19 +141,24 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
                         image_url = max_size['url']
                         break
 
+            # Дата начала не может быть раньше даты публикации поста
+            start_date, end_date = validate_dates(
+                extract_date(text), None, post_date
+            )
+
             insert_event({
                 "source": "vk",
                 "source_id": f"{domain}:{post_id}",
                 "title": title,
                 "description": None,
-                "start_date": extract_date(text),
-                "end_date": None,
+                "start_date": start_date,
+                "end_date": end_date,
                 "city": None,
                 "address": None,
                 "url": f"https://vk.com/{domain}?w=wall{owner_id}_{post_id}",
                 "raw_text": text,
                 "image_url": image_url,
-                "published_at": datetime.fromtimestamp(post['date']),
+                "published_at": post_date,
             })
             saved_on_page += 1
 

@@ -30,22 +30,51 @@ def init_db():
 
 
 def insert_event(event: dict):
-    """Вставляет событие в БД. Если событие с таким source и source_id уже есть — обновляет его."""
+    """Вставляет событие в БД. Если событие с таким source и source_id уже есть — обновляет
+    поля, которые приходят от парсеров. Поля LLM-обогащения (summary, category, embedding,
+    expert_status) не трогаются.
+
+    Обновление идёт через COALESCE: если парсер передал NULL (например, VK-пост без даты),
+    уже сохранённое значение не затирается.
+    """
+    # Парсеры передают разные наборы ключей (например, галереи не передают published_at),
+    # поэтому подставляем None для отсутствующих полей.
+    params = {
+        "source": event.get("source"),
+        "source_id": event.get("source_id"),
+        "title": event.get("title"),
+        "description": event.get("description"),
+        "start_date": event.get("start_date"),
+        "end_date": event.get("end_date"),
+        "city": event.get("city"),
+        "address": event.get("address"),
+        "url": event.get("url"),
+        "raw_text": event.get("raw_text"),
+        "image_url": event.get("image_url"),
+        "published_at": event.get("published_at"),
+    }
+
     query = text("""
         INSERT INTO events (source, source_id, title, description,
-                            start_date, end_date, city, address, url, raw_text, image_url)
+                            start_date, end_date, city, address, url, raw_text,
+                            image_url, published_at)
         VALUES (:source, :source_id, :title, :description,
-                :start_date, :end_date, :city, :address, :url, :raw_text, :image_url)
+                :start_date, :end_date, :city, :address, :url, :raw_text,
+                :image_url, :published_at)
         ON CONFLICT (source, source_id) DO UPDATE SET
             title = EXCLUDED.title,
-            description = EXCLUDED.description,
-            start_date = EXCLUDED.start_date,
-            end_date = EXCLUDED.end_date,
-            address = EXCLUDED.address,
-            image_url = EXCLUDED.image_url;
+            description = COALESCE(EXCLUDED.description, events.description),
+            start_date = COALESCE(EXCLUDED.start_date, events.start_date),
+            end_date = COALESCE(EXCLUDED.end_date, events.end_date),
+            city = COALESCE(EXCLUDED.city, events.city),
+            address = COALESCE(EXCLUDED.address, events.address),
+            url = COALESCE(EXCLUDED.url, events.url),
+            raw_text = COALESCE(EXCLUDED.raw_text, events.raw_text),
+            image_url = COALESCE(EXCLUDED.image_url, events.image_url),
+            published_at = COALESCE(EXCLUDED.published_at, events.published_at);
     """)
     try:
         with engine.begin() as conn:
-            conn.execute(query, event)
+            conn.execute(query, params)
     except SQLAlchemyError as e:
         print(f"Ошибка при вставке события: {e}")
