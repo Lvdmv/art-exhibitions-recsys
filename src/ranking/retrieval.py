@@ -23,38 +23,57 @@ DEFAULT_POOL_SIZE = 50
 # Событие без даты окончания считаем идущим ещё месяц
 ASSUMED_DURATION_SQL = "INTERVAL '1 month'"
 
-POOL_SQL = text(f"""
+# Санити-фильтр для явно битых дат (например, опечатка в годе)
+MAX_EVENT_DURATION_SQL = "INTERVAL '2 years'"
+
+
+def _build_pool_sql(with_limit: bool) -> str:
+    limit_clause = "\n    LIMIT :limit" if with_limit else ""
+    return f"""
     SELECT id, title, url, summary, category, city,
-           start_date, end_date, image_url,
+           start_date, end_date, image_url, source, source_id,
            COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) AS effective_end_date
     FROM events
-    WHERE start_date >= :today
-       OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
+    WHERE (
+        start_date >= :today
+        OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
+    )
+      AND (
+        end_date IS NULL
+        OR end_date <= start_date + {MAX_EVENT_DURATION_SQL}
+      )
     ORDER BY GREATEST(COALESCE(start_date, end_date), :today) ASC,
              COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) ASC,
-             id ASC
-    LIMIT :limit
-""")
+             id ASC{limit_clause}
+"""
+
+
+POOL_SQL = text(_build_pool_sql(with_limit=True))
+POOL_ALL_SQL = text(_build_pool_sql(with_limit=False))
 
 
 def retrieve_candidates(
-    limit: int = DEFAULT_POOL_SIZE,
+    limit: Optional[int] = DEFAULT_POOL_SIZE,
     today: Optional[date] = None,
 ):
     """Возвращает пул актуальных событий (ещё не закончившихся).
 
     - start_date >= сегодня -> событие ещё не началось;
     - end_date >= сегодня -> событие идёт;
-    - end_date IS NULL -> считаем end_date = start_date + 1 month.
+    - end_date IS NULL -> считаем end_date = start_date + 1 month;
+    - end_date > start_date + 2 года -> отбрасываем как битую дату.
 
     Порядок: сначала идущие сейчас (по дате окончания — раньше закончится
     выше), затем предстоящие по дате начала. Колонка effective_end_date —
     дата окончания с учётом допущения «+1 месяц».
+    limit=None — вернуть весь актуальный пул без ограничения.
     """
     today = today or date.today()
     today_dt = datetime.combine(today, time.min)
 
     with engine.connect() as conn:
+        if limit is None:
+            return conn.execute(POOL_ALL_SQL, {"today": today_dt}).mappings().all()
         return conn.execute(
             POOL_SQL, {"today": today_dt, "limit": limit}
         ).mappings().all()
