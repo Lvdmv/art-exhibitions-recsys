@@ -42,12 +42,38 @@ def clean_summary(value):
     return value
 
 
+def _format_date(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    return value.isoformat()
+
+
+def build_image_hint(row):
+    """Проверенные vision-данные с афиши — подсказка для текстовой модели."""
+    parts = []
+    if row.get("image_title"):
+        parts.append(f"название: {row['image_title']}")
+    if row.get("image_author"):
+        parts.append(f"автор: {row['image_author']}")
+    start = _format_date(row.get("image_start_date"))
+    end = _format_date(row.get("image_end_date"))
+    if start or end:
+        parts.append(f"даты: {start or '?'} — {end or '?'}")
+    return "; ".join(parts)
+
+
 def build_update_params(row, extracted):
     """Готовит безопасные поля UPDATE, не затирая существующие данные."""
     start_val = row.get("start_date")
     if start_val is None:
+        start_val = row.get("image_start_date")
+    if start_val is None:
         start_val = parse_date(extracted.get("start_date"))
     end_val = row.get("end_date")
+    if end_val is None:
+        end_val = row.get("image_end_date")
     if end_val is None:
         end_val = parse_date(extracted.get("end_date"))
     start_val, end_val = validate_dates(
@@ -57,7 +83,8 @@ def build_update_params(row, extracted):
     title_val = clean_llm_text(extracted.get("title"))
     if not title_val:
         title_val = (
-            clean_llm_text(row.get("title"))
+            clean_llm_text(row.get("image_title"))
+            or clean_llm_text(row.get("title"))
             or clean_llm_text(str(row.get("raw_text") or "")[:70])
             or "Без названия"
         )
@@ -91,11 +118,12 @@ def build_update_params(row, extracted):
         "id": row["id"],
     }
 
-def extract_with_llm(raw_text: str):
+def extract_with_llm(raw_text: str, image_hint: str = ""):
     """Просит локальную модель извлечь данные и вернуть JSON."""
     if not raw_text:
         return None
 
+    image_hint_block = image_hint or "нет"
     # Промпт (инструкция) для модели
     prompt = f"""
             Ты — опытный арт-критик и куратор. Твоя задача — проанализировать текст и сделать из него краткую, ёмкую карточку выставки.
@@ -108,6 +136,9 @@ def extract_with_llm(raw_text: str):
             5. Город (city) — если можешь определить (например, Эрарта — Санкт-Петербург, Гараж — Москва). Если не знаешь, оставь пустую строку.
             6. Адрес (address). Если нет, оставь пустую строку.
             7. Категорию (category) — выбери ОДНО из: "Современное искусство", "Классика", "Декоративно-прикладное", "Фотография", "Другое".
+
+            Проверенные данные с афиши (если есть — используй их как факт, не выдумывай другие):
+            {image_hint_block}
 
             ВАЖНО: 
             - Сегодняшняя дата: {datetime.now().date().isoformat()}. Если год не указан, используй ближайший подходящий год, не в прошлом.
@@ -168,7 +199,9 @@ def enrich_with_llm():
         rows = conn.execute(text("""
             SELECT id, source, title, raw_text, published_at,
                    start_date, end_date,
-                   summary, category, address, city
+                   summary, category, address, city,
+                   image_title, image_author,
+                   image_start_date, image_end_date, image_dates_text
             FROM events
             WHERE raw_text IS NOT NULL 
               --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
@@ -183,16 +216,18 @@ def enrich_with_llm():
         event_id = row['id']
         title = row['title']
         raw_text = row['raw_text']
+        image_hint = build_image_hint(row)
 
         print(f"Обрабатываем ID {event_id}: {str(title or '')[:40]}...")
+        print(f"  image: {image_hint or 'нет проверенных данных с афиши'}")
 
         # ОБРЕЗАЕМ ТЕКСТ ДО 1000 СИМВОЛОВ (чтобы ускорить LLM)
         raw_text_short = raw_text[:300] if raw_text else ""
 
         # Отправляем в модель
-        extracted = extract_with_llm(raw_text_short)
+        extracted = extract_with_llm(raw_text_short, image_hint)
         if not extracted and row.get("source") != "vk" and len(raw_text) > len(raw_text_short):
-            extracted = extract_with_llm(raw_text[:1200])
+            extracted = extract_with_llm(raw_text[:1200], image_hint)
 
         # Если модель поняла, что это не выставка (пустой JSON)
         if not extracted:
@@ -202,7 +237,12 @@ def enrich_with_llm():
             #     conn.execute(text("DELETE FROM events WHERE id = :id"), {"id": event_id})
             continue
 
-        # Обновляем базу
+        print(
+            "  text : "
+            f"title={extracted.get('title')!r} "
+            f"dates={extracted.get('start_date')}..{extracted.get('end_date')} "
+            f"category={extracted.get('category')!r}"
+        )
 
         # Проверяем ответ модели: пустой/битый title не должен затирать
         # существующее название (колонка title NOT NULL).
@@ -221,6 +261,12 @@ def enrich_with_llm():
                             category = :category
                         WHERE id = :id
                     """), params)
+        print(
+            "  final: "
+            f"title={params['title']!r} "
+            f"dates={params['start_date']}..{params['end_date']} "
+            f"category={params['category']!r}"
+        )
         print(f"✅ Обновлено ID {event_id}: {extracted.get('start_date')} - {extracted.get('end_date')}")
 
     print("LLM-обогащение завершено!")

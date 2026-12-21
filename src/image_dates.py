@@ -1,11 +1,16 @@
-"""Извлечение дат выставки с афиши через локальную vision-модель Ollama.
+"""Извлечение названия, автора и дат с афиши через vision-модель Ollama.
 
 Запуск (сначала актуальный пул):
     python -m src.image_dates --pool-only --limit 75
     python -m src.image_dates --pool-only --limit 75 --dry-run
 
-Даты применяются к start_date/end_date только если они прошли проверку
-(валидный диапазон, разумные годы, достаточная уверенность модели).
+Обрабатываются только VK-посты актуального пула: обложки сайтов галерей
+часто являются просто изображением работы, а не афишей с текстом.
+
+Vision сначала распознаёт весь текст (recognized_text), затем модель обязана
+вернуть title/author/dates_text как дословные подстроки этого текста.
+Даты применяются к start_date/end_date только если день и месяц даты реально
+есть в recognized_text; иначе существующие даты не трогаем.
 """
 
 import argparse
@@ -64,6 +69,42 @@ MAX_DURATION = timedelta(days=366 * 2)
 MAX_START_AGE = timedelta(days=366)
 MAX_START_AHEAD = timedelta(days=366 * 3)
 MAX_END_AHEAD = timedelta(days=366 * 5)
+
+VISION_TIMEOUT_SECONDS = 180
+
+GENERIC_TITLES = {
+    "без названия",
+    "untitled",
+    "выставка",
+    "афиша",
+    "poster",
+    "exhibition",
+    "abstract painting",
+    "unknown artist",
+}
+
+ORG_RE = re.compile(
+    r"(?i)("
+    r"\bгалере[яию]|\bмузе[йя]|\bфонд\w*|\bцентр\w*|\bкомитет\w*|"
+    r"\bминистерств\w*|\bадминистрац\w*|\bправительств\w*|\bдепартамент\w*|"
+    r"\bсоюз\w*|\bакадеми\w*|\bинститут\w*|\bуниверситет\w*|\bшкол\w*|"
+    r"\bмастерск\w*|\bтеатр\w*|\bбиблиотек\w*|\bкультур\w*|\bпространств\w*|"
+    r"\bстуди\w*|\bклуб\w*|\bобъединен\w*|\bассоциац\w*|\bпалат\w*|"
+    r"\bуправлен\w*|\bмэри\w*|\bгород\w*|\bрайон\w*|\bобласт\w*|"
+    r"\bобщество\w*|\bбюро\b|\bкомпан\w*|\bгрупп\w*|\bооо\b|\bано\b|"
+    r"\bгбу\w*|\bгбук\w*|\bфгбу\w*|\bросси\w*|\bсанкт-петербург\w*"
+    r")"
+)
+
+ORG_TOKEN_RE = re.compile(
+    r"(?i)^(галере[яию]|музе[йя]|фонд\w*|центр\w*|комитет\w*|министерств\w*|"
+    r"администрац\w*|правительств\w*|департамент\w*|союз\w*|академи\w*|"
+    r"институт\w*|университет\w*|школ\w*|мастерск\w*|театр\w*|библиотек\w*|"
+    r"культур\w*|пространств\w*|студи\w*|клуб\w*|объединен\w*|ассоциац\w*|"
+    r"палат\w*|управлен\w*|мэри\w*|город\w*|район\w*|област\w*|общество\w*|"
+    r"бюро|компан\w*|групп\w*|ооо|ано|гбу\w*|гбук\w*|фгбу\w*|росси\w*|"
+    r"санкт-петербург\w*)$"
+)
 
 
 def _as_date(value):
@@ -265,12 +306,83 @@ def _is_adequate(
     return True
 
 
+def _normalize_match(value: str) -> str:
+    value = (value or "").casefold().replace("ё", "е")
+    value = re.sub(r"[^\w]+", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _confirmed_in_text(value: str, recognized: str) -> tuple[bool, dict]:
+    """Проверяет, что значение действительно есть в распознанном тексте."""
+    value_norm = _normalize_match(value)
+    recognized_norm = _normalize_match(recognized)
+    if not value_norm or len(value_norm) < 3 or not recognized_norm:
+        return False, {"reason": "empty_or_short", "value_norm": value_norm}
+    if value_norm in recognized_norm:
+        return True, {"reason": "exact_substring"}
+
+    tokens = [
+        token for token in value_norm.split() if len(token) >= 3 or token.isdigit()
+    ]
+    if not tokens:
+        return False, {"reason": "no_tokens"}
+    matched = [token for token in tokens if token in recognized_norm]
+    ratio = len(matched) / len(tokens)
+    enough = (
+        (len(tokens) >= 2 and ratio >= 0.8)
+        or (len(tokens) == 1 and len(tokens[0]) >= 4 and bool(matched))
+    )
+    return enough, {
+        "reason": "token_overlap" if enough else "not_confirmed",
+        "tokens": tokens,
+        "matched": matched,
+        "ratio": round(ratio, 2),
+    }
+
+
+def _is_generic_title(title: str) -> bool:
+    return _normalize_match(title) in GENERIC_TITLES
+
+
+def _clean_author(author: str) -> str:
+    author = (author or "").strip(" \t\r\n«»\"'")
+    author = re.sub(
+        r"^(?:автор|художник|artist|author)\s*[:\-—]\s*",
+        "",
+        author,
+        flags=re.IGNORECASE,
+    )
+    return author.strip()
+
+
+def _is_organization(author: str) -> bool:
+    return bool(ORG_RE.search(author or ""))
+
+
+def _author_has_org_context(author: str, recognized: str) -> bool:
+    """Автор стоит в названии организации/площадки (напр. «Мастерская Аникушина»)."""
+    author_tokens = [t for t in _normalize_match(author).split() if len(t) >= 3]
+    recognized_tokens = _normalize_match(recognized).split()
+    if not author_tokens:
+        return False
+    stems = {token[:5] for token in author_tokens}
+    for index, token in enumerate(recognized_tokens):
+        if not any(token.startswith(stem) for stem in stems):
+            continue
+        window = recognized_tokens[max(0, index - 2) : index + 3]
+        if any(other != token and ORG_TOKEN_RE.match(other) for other in window):
+            return True
+    return False
+
+
 def _build_prompt(title: str, published: datetime | None) -> str:
     published_text = (
         published.strftime("%Y-%m-%d") if published else "неизвестна"
     )
     return f"""
-Ты читаешь афишу выставки. На изображении могут быть даты начала и окончания.
+Ты читаешь афишу художественной выставки или культурного события.
+Сначала распознай весь текст на изображении, затем извлеки поля строго из
+распознанного текста.
 
 Контекст:
 - Заголовок поста: {title[:300]}
@@ -278,32 +390,96 @@ def _build_prompt(title: str, published: datetime | None) -> str:
 
 Верни ТОЛЬКО валидный JSON такого вида:
 {{
+  "recognized_text": "",
+  "title": "",
+  "author": "",
+  "dates_text": "",
   "is_event_poster": true,
   "multiple_events": false,
-  "start_date": null,
-  "end_date": null,
-  "dates_text": "",
   "confidence": 0.0
 }}
 
 Правила:
-- start_date и end_date — даты в формате YYYY-MM-DD или null.
-- dates_text — дословно строка с датами так, как она напечатана на афише; если дат нет — пустая строка.
-- Бери даты именно выставки, а не дату открытия (вернисажа), лекции или мастер-класса.
-- Если на афише диапазон дат — start_date = первая дата, end_date = последняя.
-- Если указана только дата окончания — start_date=null, end_date = эта дата.
-- Если указана только дата начала — start_date = эта дата, end_date=null.
-- Если год на афише не указан, определи его по дате публикации поста.
-- Если на афише несколько событий или даты нечитаемы — multiple_events=true.
-- confidence: 0.0–1.0, насколько ты уверен в датах; если дат на афише нет — 0.
-- Не придумывай даты: бери только то, что реально написано на изображении.
+1. recognized_text — дословно весь читаемый текст с изображения, сохраняя
+   порядок строк. Не пересказывай, не переводи и не добавляй то, чего нет
+   на картинке.
+2. title — название выставки/события. Значение должно быть дословной
+   подстрокой recognized_text, без кавычек. Если подтвердить нельзя —
+   пустая строка.
+3. author — имя художника/автора/группы художников. Значение должно быть
+   дословной подстрокой recognized_text. Не указывай организации, музеи,
+   галереи, фонды, комитеты, школы и площадки. Если автора нет или
+   подтвердить нельзя — пустая строка.
+4. dates_text — строка с датами дословно, как напечатано на афише. Значение
+   должно быть дословной подстрокой recognized_text. Если дат нет —
+   пустая строка.
+5. is_event_poster=false только если это точно не афиша события (например,
+   фотография работы без текста). Наличие подтверждённого title важнее
+   этого флага.
+6. multiple_events=true, если на афише несколько разных событий.
+7. confidence — уверенность в распознавании текста 0..1.
+8. Не придумывай данные. Год не добавляй, если его нет на афише.
 """.strip()
+
+
+
+def _build_compact_prompt(title: str, published: datetime | None) -> str:
+    published_text = (
+        published.strftime("%Y-%m-%d") if published else "неизвестна"
+    )
+    return f"""
+Ты читаешь афишу выставки. Верни ТОЛЬКО валидный JSON:
+{{
+  "recognized_text": "",
+  "title": "",
+  "author": "",
+  "dates_text": "",
+  "is_event_poster": true,
+  "multiple_events": false,
+  "confidence": 0.0
+}}
+
+Контекст:
+- Заголовок поста: {title[:200]}
+- Дата публикации поста: {published_text}
+
+Правила:
+- recognized_text — только крупные читаемые строки (название, авторы, даты,
+  площадка), не более 400 символов. Не переписывай мелкий текст и не
+  повторяй слова.
+- title/author/dates_text — дословные подстроки recognized_text. Если
+  подтвердить нельзя — пустая строка.
+- author — только имена художников, не организации и не площадки.
+- Не придумывай данные.
+""".strip()
+
+
+def _call_vision(client, model_name: str, prompt: str, jpeg: bytes, num_predict: int):
+    response = client.chat(
+        model=model_name,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt,
+                "images": [jpeg],
+            }
+        ],
+        format="json",
+        options={"temperature": 0, "num_predict": num_predict},
+    )
+    extracted = _load_json(response["message"]["content"])
+    if not isinstance(extracted, dict):
+        raise ValueError("vision-модель вернула не JSON-объект")
+    return extracted
 
 
 def _load_rows(limit: int | None, pool_only: bool, retry_errors: bool):
     where = [
         "image_url IS NOT NULL",
         "image_url <> ''",
+        # Только VK-посты: на сайтах галерей обложка часто является
+        # изображением работы, а не афишей с текстом.
+        "source = 'vk'",
     ]
     if retry_errors:
         where.append("image_dates_error IS NOT NULL")
@@ -322,7 +498,7 @@ def _load_rows(limit: int | None, pool_only: bool, retry_errors: bool):
         )
 
     sql = f"""
-        SELECT id, title, image_url, start_date, end_date,
+        SELECT id, source, title, image_url, start_date, end_date,
                published_at, created_at,
                COALESCE(published_at, created_at) AS effective_published_at
         FROM events
@@ -378,58 +554,73 @@ def _extract_from_image(row, model_name: str, min_confidence: float):
     image = prepare_image(data, max_side=1280)
     jpeg = image_to_jpeg(image, quality=85)
 
-    response = ollama.chat(
-        model=model_name,
-        messages=[
-            {
-                "role": "user",
-                "content": prompt,
-                "images": [jpeg],
-            }
-        ],
-        format="json",
-        options={"temperature": 0, "num_predict": 300},
-    )
-    content = response["message"]["content"]
-    extracted = _load_json(content)
+    client = ollama.Client(timeout=VISION_TIMEOUT_SECONDS)
+    try:
+        try:
+            extracted = _call_vision(client, model_name, prompt, jpeg, 1200)
+        except (json.JSONDecodeError, ollama.ResponseError):
+            # Модель может зациклиться на мелком тексте и не закрыть JSON.
+            # Повторяем с компактным промптом и лимитом длины.
+            compact_prompt = _build_compact_prompt(
+                row["title"] or "", row["effective_published_at"]
+            )
+            extracted = _call_vision(client, model_name, compact_prompt, jpeg, 500)
+    finally:
+        client.close()
 
-    confidence = _as_float(extracted.get("confidence"), 0.0)
-    confidence = max(0.0, min(1.0, confidence))
+    recognized = str(extracted.get("recognized_text") or "").strip()
+    raw_title = str(extracted.get("title") or "").strip().strip("«»\"'")
+    raw_author = _clean_author(str(extracted.get("author") or ""))
+    dates_text = str(extracted.get("dates_text") or "").strip()
+    confidence = max(0.0, min(1.0, _as_float(extracted.get("confidence"), 0.0)))
     multiple_events = _as_bool(extracted.get("multiple_events"))
     is_event_poster = _as_bool(extracted.get("is_event_poster"), default=True)
-    dates_text = str(extracted.get("dates_text") or "").strip()
 
-    start = _parse_date_value(extracted.get("start_date"), published, is_end=False)
-    end = _parse_date_value(
-        extracted.get("end_date"), published, is_end=True, start_date=start
+    # title/author принимаем только как дословные подстроки recognized_text.
+    title_ok, title_meta = _confirmed_in_text(raw_title, recognized)
+    if _is_generic_title(raw_title):
+        title_ok = False
+        title_meta["generic"] = True
+
+    author_org = _is_organization(raw_author)
+    author_org_context = _author_has_org_context(raw_author, recognized)
+    author_confirmed, author_meta = _confirmed_in_text(raw_author, recognized)
+    author_ok = (
+        bool(raw_author)
+        and author_confirmed
+        and not author_org
+        and not author_org_context
     )
 
-    # Текст с афиши надёжнее ISO-полей модели: если в нём есть даты,
-    # берём их, а не потенциально выдуманные моделью значения.
-    text_start, text_end = _parse_dates_text(dates_text, published)
-    if text_start or text_end:
-        start, end = text_start, text_end
-    elif dates_text:
-        unlabeled = _parse_unlabeled_single_date(dates_text, published)
-        if unlabeled is not None:
-            # Роль (начало/конец) берём из ответа модели, но дату и год
-            # считаем сами по дате публикации.
-            if end is not None and start is None:
-                start, end = None, unlabeled
-            else:
-                start, end = unlabeled, None
+    # Даты парсим детерминированно из dates_text с якорем published_at.
+    # Применяем только те даты, день и месяц которых реально есть в
+    # recognized_text; иначе существующие даты не трогаем.
+    start = end = None
+    date_source = None
+    if dates_text:
+        parsed_start, parsed_end = _parse_dates_text(dates_text, published)
+        if parsed_start or parsed_end:
+            start, end = parsed_start, parsed_end
+            date_source = "dates_text_range"
         else:
-            # Модель вернула ISO, но в распознанном тексте таких дат нет — не доверяем.
-            if start and not _date_in_text(start, dates_text):
-                start = None
-            if end and not _date_in_text(end, dates_text):
-                end = None
-    else:
-        # Нет распознанного текста с датами — не доверяем и полям start/end.
-        start = None
-        end = None
+            unlabeled = _parse_unlabeled_single_date(dates_text, published)
+            if unlabeled is not None:
+                start = unlabeled
+                date_source = "dates_text_single"
 
-    adequate = is_event_poster and _is_adequate(
+    start_confirmed = bool(start and _date_in_text(start, recognized))
+    end_confirmed = bool(end and _date_in_text(end, recognized))
+    if not start_confirmed:
+        start = None
+    if not end_confirmed:
+        end = None
+    if start is None and end is None:
+        date_source = None
+
+    # is_event_poster=false не единственный блокер: подтверждённое название
+    # уже означает, что перед нами афиша события.
+    poster_confirmed = is_event_poster or title_ok
+    adequate = poster_confirmed and _is_adequate(
         start,
         end,
         published,
@@ -443,12 +634,24 @@ def _extract_from_image(row, model_name: str, min_confidence: float):
         "dates_text": dates_text[:1000] or None,
         "confidence": confidence,
         "multiple_events": multiple_events,
+        "is_event_poster": is_event_poster,
+        "poster_confirmed": poster_confirmed,
+        "title": raw_title if title_ok else None,
+        "title_meta": title_meta,
+        "author": raw_author if author_ok else None,
+        "author_meta": author_meta,
+        "author_org_rejected": author_org or author_org_context,
+        "start_confirmed": start_confirmed,
+        "end_confirmed": end_confirmed,
+        "date_source": date_source,
+        "recognized_text": recognized,
         "adequate": adequate,
         "raw": extracted,
     }
 
 
-def _save_result(row, result, apply_dates: bool) -> tuple[date | None, date | None]:
+
+def _save_result(row, result, apply_dates: bool):
     current_start = _as_date(row["start_date"])
     current_end = _as_date(row["end_date"])
     new_start = result["start"] if apply_dates else None
@@ -460,7 +663,14 @@ def _save_result(row, result, apply_dates: bool) -> tuple[date | None, date | No
     if new_end and not new_start and current_start and new_end < current_start:
         new_end = None
 
+    # image_start_date/image_end_date — только проверенные и пригодные даты:
+    # по их наличию llm_enricher понимает, что подсказка с афиши надёжна.
+    stored_start = new_start if apply_dates else None
+    stored_end = new_end if apply_dates else None
+
     set_parts = [
+        "image_title = :image_title",
+        "image_author = :image_author",
         "image_start_date = :image_start",
         "image_end_date = :image_end",
         "image_dates_text = :dates_text",
@@ -470,16 +680,20 @@ def _save_result(row, result, apply_dates: bool) -> tuple[date | None, date | No
     ]
     params = {
         "id": row["id"],
-        "image_start": _as_datetime(result["start"]),
-        "image_end": _as_datetime(result["end"]),
+        "image_title": result["title"],
+        "image_author": result["author"],
+        "image_start": _as_datetime(stored_start),
+        "image_end": _as_datetime(stored_end),
         "dates_text": result["dates_text"],
         "confidence": result["confidence"],
     }
 
-    if new_start and new_start != current_start:
+    start_changed = bool(new_start and new_start != current_start)
+    end_changed = bool(new_end and new_end != current_end)
+    if start_changed:
         set_parts.append("start_date = :new_start")
         params["new_start"] = _as_datetime(new_start)
-    if new_end and new_end != current_end:
+    if end_changed:
         set_parts.append("end_date = :new_end")
         params["new_end"] = _as_datetime(new_end)
 
@@ -490,7 +704,7 @@ def _save_result(row, result, apply_dates: bool) -> tuple[date | None, date | No
             ),
             params,
         )
-    return new_start, new_end
+    return new_start, new_end, start_changed, end_changed
 
 
 def _save_error(event_id: int, error: Exception | str) -> None:
@@ -520,26 +734,47 @@ def process(
     if not total:
         return
 
-    applied = 0
-    errors = 0
+    stats = {
+        "title_confirmed": 0,
+        "author_confirmed": 0,
+        "dates_confirmed": 0,
+        "rows_with_date_changes": 0,
+        "fields_changed": 0,
+        "errors": 0,
+    }
     for index, row in enumerate(rows, start=1):
         try:
             result = _extract_from_image(row, model_name, min_confidence)
             current_start = _as_date(row["start_date"])
             current_end = _as_date(row["end_date"])
+            if result["title"]:
+                stats["title_confirmed"] += 1
+            if result["author"]:
+                stats["author_confirmed"] += 1
+            if result["start"] or result["end"]:
+                stats["dates_confirmed"] += 1
+
             print(
                 f"[{index}/{total}] id={row['id']} "
-                f"image={result['start']}..{result['end']} "
+                f"title={result['title']!r} author={result['author']!r} "
+                f"dates={result['start']}..{result['end']} "
+                f"confirmed={result['start_confirmed']}/{result['end_confirmed']} "
                 f"conf={result['confidence']:.2f} "
+                f"poster={result['poster_confirmed']} "
                 f"adequate={result['adequate']} "
                 f"db={current_start}..{current_end}"
             )
+            if result["author_org_rejected"]:
+                print("    author отклонён: организация/площадка")
             if dry_run:
                 continue
             if result["adequate"]:
-                new_start, new_end = _save_result(row, result, apply_dates=True)
-                if new_start or new_end:
-                    applied += 1
+                new_start, new_end, start_changed, end_changed = _save_result(
+                    row, result, apply_dates=True
+                )
+                if start_changed or end_changed:
+                    stats["rows_with_date_changes"] += 1
+                    stats["fields_changed"] += int(start_changed) + int(end_changed)
                     print(
                         f"    обновлено: {current_start}..{current_end} -> "
                         f"{new_start or current_start}..{new_end or current_end}"
@@ -547,12 +782,20 @@ def process(
             else:
                 _save_result(row, result, apply_dates=False)
         except Exception as exc:
-            errors += 1
+            stats["errors"] += 1
             if not dry_run:
                 _save_error(row["id"], exc)
             print(f"[{index}/{total}] id={row['id']}: ошибка: {exc}")
 
-    print(f"Готово: применено обновлений {applied}, ошибок {errors}.")
+    print(
+        "Готово: "
+        f"title подтверждено {stats['title_confirmed']}, "
+        f"author подтверждено {stats['author_confirmed']}, "
+        f"дат подтверждено {stats['dates_confirmed']}, "
+        f"строк с изменением дат {stats['rows_with_date_changes']} "
+        f"(полей {stats['fields_changed']}), "
+        f"ошибок {stats['errors']}."
+    )
 
 
 def main():

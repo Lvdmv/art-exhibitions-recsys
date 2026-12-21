@@ -115,7 +115,7 @@ docker-compose up -d
 # Создать таблицы
 python -c "from src.database.db import init_db; init_db()"
 
-# Запустить полный пайплайн (парсинг -> фильтрация -> LLM -> эмбеддинги -> афиши)
+# Запустить полный пайплайн (парсинг -> фильтрация -> афиши -> LLM -> эмбеддинги)
 python pipeline.py
 ```
 
@@ -141,19 +141,25 @@ python -m src.bot.vk_recs_bot
 python -m src.generate_image_embeddings
 python -m src.generate_image_embeddings --limit 75
 
-# Даты начала/окончания с афиш через vision-модель Ollama (qwen2.5vl:7b)
+# Метаданные и даты с афиш через vision-модель Ollama (qwen2.5vl:7b)
 ollama pull qwen2.5vl:7b
 python -m src.image_dates --pool-only --dry-run   # сначала посмотреть, не меняя БД
 python -m src.image_dates --pool-only             # применить адекватные даты
 ```
 
-Эти шаги также входят в `pipeline.py` и ежедневный DAG Airflow.
+Эти шаги также входят в `pipeline.py` и ежедневный DAG Airflow: vision-этап
+идёт до `llm_enricher`, а проверенные данные с афиши передаются текстовой Qwen
+как подсказка (в логах видны оба варианта — image и text).
 
 Vision-модель (`VISION_MODEL_NAME` в `config.py`) отдельная от текстовой Qwen:
-`Qwen2.5-7B-Instruct` изображения не принимает. Даты с афиши применяются к
-`start_date`/`end_date`, только если модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`),
-диапазон корректен, а годы разумны относительно даты публикации. Исходные
-распознанные даты и текст сохраняются в `image_start_date`, `image_end_date`,
+`Qwen2.5-7B-Instruct` изображения не принимает. Обрабатываются только VK-посты
+актуального пула. Модель сначала распознаёт `recognized_text`, затем возвращает
+`title`/`author`/`dates_text` как дословные подстроки этого текста; неподтверждённые
+поля отбрасываются, а `author` дополнительно фильтруется от организаций и площадок.
+Даты применяются к `start_date`/`end_date`, только если они подтверждены в
+`recognized_text`, модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`), диапазон корректен,
+а годы разумны относительно даты публикации. Проверенные поля сохраняются в
+`image_title`, `image_author`, `image_start_date`, `image_end_date`,
 `image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error`,
 чтобы не обрабатывать запись повторно (повтор — флагом `--retry-errors`).
 
