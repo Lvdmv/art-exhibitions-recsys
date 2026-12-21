@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 from src.database.db import insert_event, engine
 from src.utils import validate_dates
+from galleries_config import VK_GROUPS
 
 load_dotenv()
 
@@ -14,42 +15,8 @@ VK_TOKEN = os.getenv("VK_ACCESS_TOKEN")
 VK_API_VERSION = "5.199"
 API_URL = "https://api.vk.com/method/wall.get"
 
-# Публичные сообщества галерей и музеев (domain — часть ссылки после vk.com/)
-GROUPS = [
-    "vk_group_23"              # Gallery 57
-    ,"vk_group_25"           # VK Group G
-    ,"vk_group_35"        # Museum Z
-    ,"vk_group_51"            # Gallery 18
-    ,"vk_group_38"         # Gallery 7
-    ,"vk_group_49"     # VK Group T
-    ,"vk_group_04"    # Gallery 2 (в VK)
-    ,"vk_group_31"    # Gallery 55
-    ,"vk_group_26"      # VK Group Z (если есть)
-    ,"vk_group_21"     # Союз художников
-    ,"vk_group_24"
-    ,"vk_group_22"
-    ,"vk_group_43"
-    ,"vk_group_44"
-    ,"vk_group_15"
-    ,"vk_group_12"
-    ,"vk_group_05"
-    ,"vk_group_48"
-    ,"vk_group_30"
-    ,"vk_group_29"
-    ,"vk_group_47"
-    ,"vk_group_36"
-    ,"vk_group_20"
-    ,"vk_group_41"
-    ,"vk_group_10"
-    ,"vk_group_11"
-    ,"vk_group_09"
-    ,"vk_group_19"
-    ,"vk_group_06"
-    ,"vk_group_01"
-    ,"vk_group_18"
-    ,"gallery_5"
-
-]
+# Домены берём из единого списка VK_GROUPS в galleries_config.py
+GROUPS = [group["domain"] for group in VK_GROUPS]
 
 DATE_RE = re.compile(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})")
 
