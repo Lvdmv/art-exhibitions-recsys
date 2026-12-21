@@ -29,27 +29,27 @@ if __name__ == "__main__":
     # 2. Фильтрация мусора
     run_step("src.filter_events", "Фильтрация мусора (навигация, аудиогиды)")
 
-    # 3. LLM-обогащение
+    # 3. Даты и метаданные с афиш через vision-модель (только VK, актуальный пул)
+    run_step(
+        "src.image_dates",
+        "Извлечение названия, автора и дат с афиш",
+        extra_args=["--pool-only"],
+    )
+
+    # 4. LLM-обогащение (Qwen получает проверенные данные с афиши как подсказку)
     run_step(
         "src.llm_enricher",
         "LLM-обогащение (Qwen 2.5)",
         extra_args=["modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"]
     )
 
-    # 4. Генерация эмбеддингов
+    # 5. Генерация эмбеддингов
     run_step("src.generate_embeddings", "Генерация эмбеддингов")
 
-    # 5. CLIP-эмбеддинги афиш
+    # 6. CLIP-эмбеддинги афиш
     run_step(
         "src.generate_image_embeddings",
         "Генерация CLIP-эмбеддингов афиш",
-    )
-
-    # 6. Даты с афиш через vision-модель (только актуальный пул)
-    run_step(
-        "src.image_dates",
-        "Извлечение дат с афиш",
-        extra_args=["--pool-only"],
     )
 
     print("\nПАЙПЛАЙН ЗАВЕРШЕН УСПЕШНО!")

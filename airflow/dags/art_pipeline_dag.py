@@ -41,28 +41,28 @@ with DAG(
         bash_command='cd /opt/airflow/project && python -m src.filter_events',
     )
 
-    # Задача 4: LLM-обогащение (Qwen)
+    # Задача 4: Метаданные и даты с афиш (vision-модель, только VK и актуальный пул)
+    image_dates = BashOperator(
+        task_id='image_dates',
+        bash_command='cd /opt/airflow/project && python -m src.image_dates --pool-only',
+    )
+
+    # Задача 5: LLM-обогащение (Qwen получает проверенные данные с афиши)
     llm_qwen = BashOperator(
         task_id='llm_qwen',
         bash_command='cd /opt/airflow/project && python -m src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"',
     )
 
-    # Задача 5: Генерация эмбеддингов
+    # Задача 6: Генерация эмбеддингов
     generate_embeddings = BashOperator(
         task_id='generate_embeddings',
         bash_command='cd /opt/airflow/project && python -m src.generate_embeddings',
     )
 
-    # Задача 6: CLIP-эмбеддинги афиш
+    # Задача 7: CLIP-эмбеддинги афиш
     generate_image_embeddings = BashOperator(
         task_id='generate_image_embeddings',
         bash_command='cd /opt/airflow/project && python -m src.generate_image_embeddings',
-    )
-
-    # Задача 7: Даты с афиш (vision-модель, только актуальный пул)
-    image_dates = BashOperator(
-        task_id='image_dates',
-        bash_command='cd /opt/airflow/project && python -m src.image_dates --pool-only',
     )
 
     # Определяем порядок выполнения
@@ -70,8 +70,8 @@ with DAG(
         parse_galleries
         >> parse_vk
         >> filter_events
+        >> image_dates
         >> llm_qwen
         >> generate_embeddings
         >> generate_image_embeddings
-        >> image_dates
     )
