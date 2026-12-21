@@ -1,10 +1,89 @@
 import ollama
 import json
+import re
 from sqlalchemy import text
 from src.database.db import engine
 from datetime import datetime
 import config
 from src.utils import validate_dates
+
+_LLM_GARBAGE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_PLACEHOLDER_DATE_RE = re.compile(r"\bYYYY-MM-DD\b", re.IGNORECASE)
+_INVALID_TEXT_VALUES = {"", "N/A", "Undefined", "None", "null"}
+_ALLOWED_CATEGORIES = {
+    "Современное искусство",
+    "Классика",
+    "Декоративно-прикладное",
+    "Фотография",
+    "Другое",
+}
+
+def clean_llm_text(value):
+    """Оставляет осмысленную строку от LLM или возвращает None."""
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if not value or value in _INVALID_TEXT_VALUES:
+        return None
+    if _LLM_GARBAGE_RE.search(value) or _PLACEHOLDER_DATE_RE.search(value):
+        return None
+    return value
+
+
+def clean_summary(value):
+    value = clean_llm_text(value)
+    if value and (
+        "event not found" in value.lower()
+        or "не найдено" in value.lower()
+    ):
+        return None
+    return value
+
+
+def build_update_params(row, extracted):
+    """Готовит безопасные поля UPDATE, не затирая существующие данные."""
+    start_val = parse_date(extracted.get("start_date"))
+    end_val = parse_date(extracted.get("end_date"))
+    start_val, end_val = validate_dates(
+        start_val, end_val, row["published_at"]
+    )
+
+    title_val = clean_llm_text(extracted.get("title"))
+    if not title_val:
+        title_val = (
+            clean_llm_text(row.get("title"))
+            or clean_llm_text(str(row.get("raw_text") or "")[:70])
+            or "Без названия"
+        )
+
+    summary_val = clean_summary(extracted.get("summary"))
+    if summary_val is None:
+        summary_val = clean_summary(row.get("summary"))
+
+    category_val = clean_llm_text(extracted.get("category"))
+    if category_val not in _ALLOWED_CATEGORIES:
+        category_val = clean_llm_text(row.get("category"))
+
+    addr_val = (
+        clean_llm_text(extracted.get("address"))
+        or clean_llm_text(row.get("address"))
+    )
+    city_val = (
+        clean_llm_text(extracted.get("city"))
+        or clean_llm_text(row.get("city"))
+        or "Санкт-Петербург"
+    )
+
+    return {
+        "title": title_val,
+        "start_date": start_val,
+        "end_date": end_val,
+        "address": addr_val,
+        "city": city_val,
+        "summary": summary_val,
+        "category": category_val,
+        "id": row["id"],
+    }
 
 def extract_with_llm(raw_text: str):
     """Просит локальную модель извлечь данные и вернуть JSON."""
@@ -46,6 +125,9 @@ def extract_with_llm(raw_text: str):
 
         content = response['message']['content']
         data = json.loads(content)
+        if not isinstance(data, dict):
+            print(f"LLM вернула не JSON-объект: {type(data).__name__}")
+            return None
         return data
     except Exception as e:
         print(f"Ошибка LLM: {e}")
@@ -67,7 +149,8 @@ def enrich_with_llm():
     # Берем события, где есть текст, но нет дат (или они мусорные)
     with engine.begin() as conn:
         rows = conn.execute(text("""
-            SELECT id, title, raw_text, published_at
+            SELECT id, title, raw_text, published_at,
+                   summary, category, address, city
             FROM events
             WHERE raw_text IS NOT NULL 
               --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
@@ -83,7 +166,7 @@ def enrich_with_llm():
         title = row['title']
         raw_text = row['raw_text']
 
-        print(f"Обрабатываем ID {event_id}: {title[:40]}...")
+        print(f"Обрабатываем ID {event_id}: {str(title or '')[:40]}...")
 
         # ОБРЕЗАЕМ ТЕКСТ ДО 1000 СИМВОЛОВ (чтобы ускорить LLM)
         raw_text_short = raw_text[:300] if raw_text else ""
@@ -101,29 +184,9 @@ def enrich_with_llm():
 
         # Обновляем базу
 
-        # Очищаем пустые строки и невалидные значения (превращаем их в None)
-        start_val = parse_date(extracted.get("start_date"))
-        end_val = parse_date(extracted.get("end_date"))
-        start_val, end_val = validate_dates(
-            start_val, end_val, row["published_at"]
-        )
-
-        # Адрес и город просто проверяем на пустоту
-        addr_val = extracted.get("address")
-        city_val = extracted.get("city")
-        summary_val = extracted.get("summary")
-
-        if addr_val in ["", "N/A", "Undefined", "None"]:
-            addr_val = None
-        if city_val in ["", "N/A", "Undefined", "None"]:
-            city_val = None
-        # Если модель не нашла город, ставим дефолтный
-        if not city_val:
-            city_val = "Санкт-Петербург"
-
-        # Если summary содержит мусор (например, "event not found"), ставим None
-        if summary_val and ("event not found" in summary_val.lower() or "не найдено" in summary_val.lower()):
-            summary_val = None
+        # Проверяем ответ модели: пустой/битый title не должен затирать
+        # существующее название (колонка title NOT NULL).
+        params = build_update_params(row, extracted)
 
         # Обновляем базу
         with engine.begin() as conn:
@@ -137,16 +200,7 @@ def enrich_with_llm():
                             summary = :summary,
                             category = :category
                         WHERE id = :id
-                    """), {
-                "title": extracted.get("title"),
-                "start_date": start_val,
-                "end_date": end_val,
-                "address": addr_val,
-                "city": city_val,
-                "summary": summary_val,
-                "category": extracted.get("category"),
-                "id": event_id
-            })
+                    """), params)
         print(f"✅ Обновлено ID {event_id}: {extracted.get('start_date')} - {extracted.get('end_date')}")
 
     print("LLM-обогащение завершено!")
