@@ -226,6 +226,7 @@ def enrich_with_llm():
             WHERE raw_text IS NOT NULL 
               --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
               AND (summary IS NULL OR category IS NULL)
+              AND (expert_status IS NULL OR expert_status <> 'rejected')
             --LIMIT 50 
         """)).mappings().all()
 

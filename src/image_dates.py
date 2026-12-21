@@ -473,7 +473,12 @@ def _call_vision(client, model_name: str, prompt: str, jpeg: bytes, num_predict:
     return extracted
 
 
-def _load_rows(limit: int | None, pool_only: bool, retry_errors: bool):
+def _load_rows(
+    limit: int | None,
+    pool_only: bool,
+    retry_errors: bool,
+    event_ids: list[int] | None = None,
+):
     where = [
         "image_url IS NOT NULL",
         "image_url <> ''",
@@ -481,10 +486,15 @@ def _load_rows(limit: int | None, pool_only: bool, retry_errors: bool):
         # изображением работы, а не афишей с текстом.
         "source = 'vk'",
     ]
+    params = {}
     if retry_errors:
         where.append("image_dates_error IS NOT NULL")
     else:
         where.append("image_dates_processed_at IS NULL")
+
+    if event_ids:
+        where.append("id = ANY(:event_ids)")
+        params["event_ids"] = list(event_ids)
 
     if pool_only:
         where.append(
@@ -505,7 +515,6 @@ def _load_rows(limit: int | None, pool_only: bool, retry_errors: bool):
         WHERE {' AND '.join(where)}
         ORDER BY id
     """
-    params = {}
     if limit is not None:
         sql += " LIMIT :limit"
         params["limit"] = limit
@@ -727,8 +736,14 @@ def process(
     dry_run: bool = False,
     model_name: str = VISION_MODEL_NAME,
     min_confidence: float = IMAGE_DATES_MIN_CONFIDENCE,
+    event_ids: list[int] | None = None,
 ):
-    rows = _load_rows(limit=limit, pool_only=pool_only, retry_errors=retry_errors)
+    rows = _load_rows(
+        limit=limit,
+        pool_only=pool_only,
+        retry_errors=retry_errors,
+        event_ids=event_ids,
+    )
     total = len(rows)
     print(f"Афиш для обработки: {total} (модель: {model_name})")
     if not total:
@@ -804,6 +819,11 @@ def main():
     parser.add_argument("--pool-only", action="store_true")
     parser.add_argument("--retry-errors", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--ids",
+        default=None,
+        help="Обработать конкретные id через запятую (например, 1,2,3)",
+    )
     parser.add_argument("--model", default=VISION_MODEL_NAME)
     parser.add_argument(
         "--min-confidence",
@@ -811,6 +831,14 @@ def main():
         default=IMAGE_DATES_MIN_CONFIDENCE,
     )
     args = parser.parse_args()
+
+    event_ids = None
+    if args.ids:
+        event_ids = [
+            int(value.strip())
+            for value in re.split(r"[\s,]+", args.ids)
+            if value.strip()
+        ]
 
     try:
         process(
@@ -820,6 +848,7 @@ def main():
             dry_run=args.dry_run,
             model_name=args.model,
             min_confidence=args.min_confidence,
+            event_ids=event_ids,
         )
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")

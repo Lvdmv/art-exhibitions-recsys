@@ -145,6 +145,7 @@ python -m src.generate_image_embeddings --limit 75
 ollama pull qwen2.5vl:7b
 python -m src.image_dates --pool-only --dry-run   # сначала посмотреть, не меняя БД
 python -m src.image_dates --pool-only             # применить адекватные даты
+python -m src.image_dates --ids 1,2,3             # конкретные id вне актуального пула
 ```
 
 Эти шаги также входят в `pipeline.py` и ежедневный DAG Airflow: vision-этап
@@ -162,6 +163,8 @@ Vision-модель (`VISION_MODEL_NAME` в `config.py`) отдельная от
 `image_title`, `image_author`, `image_start_date`, `image_end_date`,
 `image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error`,
 чтобы не обрабатывать запись повторно (повтор — флагом `--retry-errors`).
+Записи, помеченные `expert_status='rejected'`, пропускаются `llm_enricher` и не
+попадают в выдачу.
 
 ---
 
