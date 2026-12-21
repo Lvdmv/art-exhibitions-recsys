@@ -99,8 +99,8 @@ POSTGRES_PORT=5432
 
 # ВКонтакте
 VK_ACCESS_TOKEN=ваш_токен_для_парсинга
-VK_GROUP_TOKEN=ваш_токен_для_бота_разметки
-VK_RECS_GROUP_TOKEN=ваш_токен_для_бота_выдачи
+VK_GROUP_TOKEN=ваш_токен_для_бота_выдачи
+VK_RECS_GROUP_TOKEN=ваш_токен_для_бота_разметки
 ```
 
 ### 3. Запуск базы данных
@@ -115,16 +115,22 @@ docker-compose up -d
 # Создать таблицы
 python -c "from src.database.db import init_db; init_db()"
 
-# Запустить полный пайплайн (парсинг -> фильтрация -> LLM -> эмбеддинги)
+# Запустить полный пайплайн (парсинг -> фильтрация -> LLM -> эмбеддинги -> афиши)
 python pipeline.py
 ```
 
 ### 5. Запуск ботов
 
 ```bash
-# Бот выдачи: список актуальных выставок (отдельное сообщество и токен)
+# Бот выдачи: список актуальных выставок
+python -m src.bot.vk_bot
+
+# Бот-разметчик (лайки/скипы для обучения ранкера)
 python -m src.bot.vk_recs_bot
 ```
+
+Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса
+не могут одновременно использовать один токен в long-poll.
 
 ### 6. Обработка афиш: визуальные эмбеддинги и даты с картинок
 
@@ -139,6 +145,18 @@ python -m src.generate_image_embeddings --limit 75
 ollama pull qwen2.5vl:7b
 python -m src.image_dates --pool-only --dry-run   # сначала посмотреть, не меняя БД
 python -m src.image_dates --pool-only             # применить адекватные даты
+```
+
+Эти шаги также входят в `pipeline.py` и ежедневный DAG Airflow.
+
+Vision-модель (`VISION_MODEL_NAME` в `config.py`) отдельная от текстовой Qwen:
+`Qwen2.5-7B-Instruct` изображения не принимает. Даты с афиши применяются к
+`start_date`/`end_date`, только если модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`),
+диапазон корректен, а годы разумны относительно даты публикации. Исходные
+распознанные даты и текст сохраняются в `image_start_date`, `image_end_date`,
+`image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error`,
+чтобы не обрабатывать запись повторно (повтор — флагом `--retry-errors`).
+
 ---
 
 ## 📊 Что уже сделано (Roadmap)
