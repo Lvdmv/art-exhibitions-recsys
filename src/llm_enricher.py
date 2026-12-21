@@ -19,6 +19,26 @@ _ALLOWED_CATEGORIES = {
 }
 _LLM_TIMEOUT_SECONDS = 180
 _LLM_NUM_PREDICT = 600
+_LLM_TEXT_MAX_CHARS = 1500
+_SENTENCE_END_RE = re.compile(r"[.!?…](?=\s|$)|\n+")
+
+
+def truncate_text_for_llm(text_value: str, limit: int = _LLM_TEXT_MAX_CHARS):
+    """Обрезает текст по границе предложения (или пробела), не по середине слова.
+
+    Возвращает (текст, был_ли_обрезан).
+    """
+    text_value = text_value or ""
+    if len(text_value) <= limit:
+        return text_value, False
+
+    cut = None
+    for match in _SENTENCE_END_RE.finditer(text_value[:limit]):
+        cut = match.end()
+    if cut is None or cut < limit // 2:
+        whitespace_cut = text_value.rfind(" ", 0, limit)
+        cut = whitespace_cut if whitespace_cut >= limit // 2 else limit
+    return text_value[:cut].rstrip(), True
 
 def clean_llm_text(value):
     """Оставляет осмысленную строку от LLM или возвращает None."""
@@ -221,13 +241,16 @@ def enrich_with_llm():
         print(f"Обрабатываем ID {event_id}: {str(title or '')[:40]}...")
         print(f"  image: {image_hint or 'нет проверенных данных с афиши'}")
 
-        # ОБРЕЗАЕМ ТЕКСТ ДО 1000 СИМВОЛОВ (чтобы ускорить LLM)
-        raw_text_short = raw_text[:300] if raw_text else ""
+        # ОБРЕЗАЕМ ТЕКСТ ДО 1500 СИМВОЛОВ ПО ГРАНИЦЕ ПРЕДЛОЖЕНИЯ
+        raw_text_short, was_truncated = truncate_text_for_llm(raw_text)
+        if was_truncated:
+            print(
+                f"WARNING: ID {event_id}: текст обрезан с {len(raw_text)} "
+                f"до {len(raw_text_short)} символов"
+            )
 
         # Отправляем в модель
         extracted = extract_with_llm(raw_text_short, image_hint)
-        if not extracted and row.get("source") != "vk" and len(raw_text) > len(raw_text_short):
-            extracted = extract_with_llm(raw_text[:1200], image_hint)
 
         # Если модель поняла, что это не выставка (пустой JSON)
         if not extracted:
