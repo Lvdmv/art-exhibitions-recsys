@@ -15,6 +15,42 @@ from src.ranking.retrieval import effective_end_date, retrieve_candidates
 
 _TITLE_NOISE_RE = re.compile(r"[^0-9a-zа-я]+")
 
+# Явные даты в тексте поста/афиши: 25.12.2026, 2026-12-25,
+# «25 декабря», «14–20 декабря», «17 декабря».
+_MONTH_PART = (
+    r"(?:январ[ьяе]|феврал[ьяе]|март[ае]?|апрел[ьея]|ма[йяе]|"
+    r"июн[ьяе]|июл[ьяе]|август[ае]?|сентябр[ьяе]|октябр[ьяе]|"
+    r"ноябр[ьяе]|декабр[ьяе])"
+)
+_EXPLICIT_DATE_RES = (
+    re.compile(
+        r"\b(?:0?[1-9]|[12]\d|3[01])[./](?:0?[1-9]|1[0-2])"
+        r"(?:[./]\d{2,4})?\b"
+    ),
+    re.compile(r"\b20\d{2}-\d{2}-\d{2}\b"),
+    re.compile(
+        rf"\b(?:0?[1-9]|[12]\d|3[01])\s+{_MONTH_PART}\b",
+        re.IGNORECASE,
+    ),
+)
+
+# Явный мусор от LLM: CJK-иероглифы и placeholder-даты.
+_LLM_GARBAGE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_PLACEHOLDER_DATE_RE = re.compile(r"\bYYYY-MM-DD\b", re.IGNORECASE)
+
+_QUOTED_RE = re.compile(r"[«\"“„]([^«»\"“”„\n]{2,120})[»\"”]")
+
+_ALIAS_STOPWORDS = {
+    "выставка",
+    "выставки",
+    "галерея",
+    "вернисаж",
+    "открытие",
+    "проект",
+    "событие",
+    "афиша",
+}
+
 
 def normalize_title(title: Optional[str]) -> str:
     """Нормализация заголовка для схлопывания дублей-перепостов."""
@@ -32,6 +68,57 @@ def gallery_name(event) -> str:
     return SOURCE_NAMES.get(source, source or "Неизвестная галерея")
 
 
+def _has_explicit_date(event) -> bool:
+    """Есть ли у поста собственная дата события, а не дата публикации.
+
+    Даты с афиши (image_start_date/image_end_date) уже прошли проверку
+    адекватности в src/image_dates.py, поэтому считаются явными.
+    """
+    if event.get("image_start_date") is not None or event.get(
+        "image_end_date"
+    ) is not None:
+        return True
+    text = " ".join(
+        str(event.get(key) or "")
+        for key in ("raw_text", "title", "summary")
+    )
+    return any(regex.search(text) for regex in _EXPLICIT_DATE_RES)
+
+
+def _is_dated_vk_post(event) -> bool:
+    """Отсекает VK-посты, у которых дата начала — просто published_at.
+
+    VK-парсер через validate_dates() ставит start_date = published_at,
+    если в тексте нет распознанной даты. Из-за этого новости, анонсы
+    встреч и рассказы о картинах попадают в актуальный пул. Оставляем
+    такие посты только при наличии явной даты/афиши или end_date.
+    """
+    if (event.get("source") or "") != "vk":
+        return True
+    start = event.get("start_date")
+    published = event.get("published_at")
+    if (
+        event.get("end_date") is None
+        and start is not None
+        and published is not None
+        and start == published
+        and not _has_explicit_date(event)
+    ):
+        return False
+    return True
+
+
+def _is_llm_garbage(event) -> bool:
+    """Отсекает явные галлюцинации LLM (CJK-вставки, placeholder-даты)."""
+    for key in ("title", "summary"):
+        value = str(event.get(key) or "")
+        if _LLM_GARBAGE_RE.search(value) or _PLACEHOLDER_DATE_RE.search(
+            value
+        ):
+            return True
+    return False
+
+
 def _duplicate_priority(event) -> tuple:
     """Какой из дублей оставить: с известной датой конца и более свежий."""
     return (
@@ -39,6 +126,80 @@ def _duplicate_priority(event) -> tuple:
         str(event.get("start_date") or ""),
         event.get("id") or 0,
     )
+
+
+def _source_group_key(event) -> str:
+    """Ключ сообщества/галереи: дубли ищем в пределах одного источника."""
+    source = event.get("source") or ""
+    if source == "vk":
+        source_id = event.get("source_id") or ""
+        return "vk:" + source_id.split(":", 1)[0].strip().lower()
+    return f"site:{source.lower()}"
+
+
+def _quoted_titles(text: str) -> set[str]:
+    return {
+        normalize_title(match)
+        for match in _QUOTED_RE.findall(text or "")
+        if normalize_title(match)
+    }
+
+
+def _aliases_of(event, ignored: set[str]) -> set[str]:
+    """Названия выставки, по которым можно узнать её перепосты."""
+    aliases = {normalize_title(event.get("title"))}
+    aliases |= _quoted_titles(event.get("title") or "")
+    return {
+        alias
+        for alias in aliases
+        if len(alias) >= 4
+        and alias not in _ALIAS_STOPWORDS
+        and alias not in ignored
+    }
+
+
+def dedupe_referenced_posts(events: Sequence) -> list:
+    """Схлопывает посты одного сообщества, ссылающиеся на ту же выставку.
+
+    Например, «Дом в лесу» (с датами и end_date) остаётся, а анонс
+    встречи с художницей и пост об открытии, где в тексте упомянута
+    выставка «Дом в лесу», отбрасываются как дубли.
+    """
+    groups: dict[str, list] = {}
+    for event in events:
+        groups.setdefault(_source_group_key(event), []).append(event)
+
+    result = []
+    for group_events in groups.values():
+        ordered = sorted(
+            group_events, key=_duplicate_priority, reverse=True
+        )
+        aliases: set[str] = set()
+        for event in ordered:
+            ignored = {
+                normalize_title(gallery_name(event)),
+                normalize_title(
+                    (event.get("source_id") or "").split(":", 1)[0]
+                ),
+            }
+            raw_text = " ".join(
+                str(event.get(key) or "")
+                for key in ("title", "raw_text", "summary")
+            )
+            references = _quoted_titles(raw_text)
+            normalized_raw = normalize_title(raw_text)
+
+            is_duplicate = any(
+                alias in references
+                or (len(alias) >= 8 and alias in normalized_raw)
+                for alias in aliases
+            )
+            if is_duplicate:
+                continue
+
+            result.append(event)
+            aliases |= _aliases_of(event, ignored)
+    return result
 
 
 def dedupe_events(events: Sequence) -> list:
@@ -92,7 +253,13 @@ def get_actual_events(limit: Optional[int] = None, today: Optional[date] = None)
     событий без end_date.
     """
     events = retrieve_candidates(limit=None, today=today)
+    events = [
+        event
+        for event in events
+        if not _is_llm_garbage(event) and _is_dated_vk_post(event)
+    ]
     events = dedupe_events(events)
+    events = dedupe_referenced_posts(events)
     events = sort_events(events, today=today)
     if limit is not None:
         events = events[:limit]
