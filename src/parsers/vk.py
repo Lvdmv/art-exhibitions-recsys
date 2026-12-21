@@ -47,6 +47,7 @@ GROUPS = [
     ,"vk_group_06"
     ,"vk_group_01"
     ,"vk_group_18"
+    ,"gallery_5"
 
 ]
 
