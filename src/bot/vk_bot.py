@@ -431,4 +431,4 @@ if __name__ == "__main__":
             print("Использование: python -m src.bot.vk_bot --test-photo <peer_id>")
     else:
         print("🚀 VK Бот запущен...")
-        bot.run_forever()
+        bot.run()
