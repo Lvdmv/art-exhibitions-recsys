@@ -135,6 +135,31 @@ python -m src.bot.vk_recs_bot
 Боту выдачи нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса
 не могут одновременно использовать один токен в long-poll.
 
+### 6. Обработка афиш: визуальные эмбеддинги и даты с картинок
+
+Текстовый `embedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384) и
+визуальный `image_embedding` (CLIP `openai/clip-vit-base-patch32`, 512) хранятся
+раздельно: это разные векторные пространства, их нельзя склеивать.
+
+```bash
+# CLIP-эмбеддинги картинок (инкрементально, по image_url)
+python -m src.generate_image_embeddings
+python -m src.generate_image_embeddings --limit 75
+
+# Даты начала/окончания с афиш через vision-модель Ollama (qwen2.5vl:7b)
+ollama pull qwen2.5vl:7b
+python -m src.image_dates --pool-only --dry-run   # сначала посмотреть, не меняя БД
+python -m src.image_dates --pool-only             # применить адекватные даты
+```
+
+Vision-модель (`VISION_MODEL_NAME` в `config.py`) отдельная от текстовой Qwen:
+`Qwen2.5-7B-Instruct` изображения не принимает. Даты с афиши применяются к
+`start_date`/`end_date`, только если модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`),
+диапазон корректен, а годы разумны относительно даты публикации. Исходные
+распознанные даты и текст сохраняются в `image_start_date`, `image_end_date`,
+`image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error`,
+чтобы не обрабатывать запись повторно (повтор — флагом `--retry-errors`).
+
 ---
 
 ## 📊 Что уже сделано (Roadmap)
