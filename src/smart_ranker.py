@@ -4,47 +4,60 @@ from datetime import date, datetime, time
 from sqlalchemy import text
 from src.database.db import engine
 from config import DISLIKE_WEIGHT
-from src.ranking.retrieval import ASSUMED_DURATION_SQL
+from src.ranking.retrieval import ASSUMED_DURATION_SQL, profile_similarity
 
-def get_vectors_by_status(status):
-    """Достает векторы из базы по статусу."""
-    with engine.begin() as conn:
+def get_vectors_by_status(status, column="embedding"):
+    """Достает векторы из базы по статусу разметки."""
+    if column not in {"embedding", "image_embedding"}:
+        raise ValueError(f"Неизвестная колонка эмбеддинга: {column}")
+    with engine.connect() as conn:
         rows = conn.execute(
-            text("SELECT embedding FROM events WHERE expert_status = :status AND embedding IS NOT NULL"),
+            text(
+                f"SELECT {column} AS vec FROM events "
+                f"WHERE expert_status = :status AND {column} IS NOT NULL"
+            ),
             {"status": status}
         ).mappings().all()
     vectors = []
     for row in rows:
         # SQLAlchemy возвращает вектор как строку, преобразуем её в список
-        vec_str = row["embedding"]
-        if isinstance(vec_str, str):
-            vectors.append(json.loads(vec_str))
+        vec = row["vec"]
+        if isinstance(vec, str):
+            vectors.append(json.loads(vec))
         else:
-            vectors.append(vec_str)
+            vectors.append(vec)
     return vectors
 
 
-def calculate_user_profile():
-    """Вычисляет вектор предпочтений на основе лайков и пропусков."""
-    liked_vecs = get_vectors_by_status("liked")
-    skipped_vecs = get_vectors_by_status("skipped")
-
-    # Если нет лайков, возвращаем None (система будет показывать всё подряд)
+def _mean_profile(liked_vecs, skipped_vecs):
+    """Средний вектор лайков минус DISLIKE_WEIGHT * средний вектор пропусков."""
     if not liked_vecs:
         return None
-
-    # 1. Средний вектор лайков
     avg_liked = np.mean(liked_vecs, axis=0)
-
-    # 2. Средний вектор пропусков (если есть)
     if skipped_vecs:
         avg_skipped = np.mean(skipped_vecs, axis=0)
-        # Итоговый профиль: притягиваемся к лайкам, отталкиваемся от дизлайков (вес 0.3)
         profile = avg_liked - DISLIKE_WEIGHT * avg_skipped
     else:
         profile = avg_liked
-
     return profile.tolist()
+
+
+def calculate_user_profile():
+    """Профиль предпочтений отдельно для текста и картинок.
+
+    Возвращает (text_profile, image_profile): 384 и 512 — разные пространства,
+    смешивать их нельзя. None — в этом пространстве ещё нет лайков.
+    """
+    return (
+        _mean_profile(
+            get_vectors_by_status("liked", "embedding"),
+            get_vectors_by_status("skipped", "embedding"),
+        ),
+        _mean_profile(
+            get_vectors_by_status("liked", "image_embedding"),
+            get_vectors_by_status("skipped", "image_embedding"),
+        ),
+    )
 
 
 def get_next_recommendations(limit=5):
@@ -53,30 +66,34 @@ def get_next_recommendations(limit=5):
     Оставлено как заготовка для будущего serving-слоя: после подключения
     retrieve_candidates() + CatBoost этот путь надо переписать.
     """
-    profile = calculate_user_profile()
+    text_profile, image_profile = calculate_user_profile()
+    has_profile = text_profile is not None or image_profile is not None
 
-    with engine.begin() as conn:
-        if profile is None:
-            # Если лайков еще нет, показываем просто случайные (или новые)
+    with engine.connect() as conn:
+        if not has_profile:
+            # Если лайков еще нет, показываем просто новые
             query = text("""
-                SELECT id, title, url FROM events 
-                WHERE expert_status IS NULL AND embedding IS NOT NULL 
+                SELECT id, title, url FROM events
+                WHERE expert_status IS NULL
+                  AND (embedding IS NOT NULL OR image_embedding IS NOT NULL)
                 ORDER BY id DESC LIMIT :limit
             """)
             results = conn.execute(query, {"limit": limit}).mappings().all()
         else:
-            # Ищем ближайшие к профилю
-            query = text("""
-                            SELECT id, title, url, summary, category, city, start_date, image_url,
-                                   1 - (embedding <=> CAST(:profile AS vector)) as similarity
-                            FROM events
-                            WHERE expert_status IS NULL 
-                              AND embedding IS NOT NULL
-                              AND (summary IS NOT NULL OR category IS NOT NULL)
-                            ORDER BY embedding <=> CAST(:profile AS vector)
-                            LIMIT :limit;
-                        """)
-            results = conn.execute(query, {"profile": profile, "limit": limit}).mappings().all()
+            similarity, params = profile_similarity(text_profile, image_profile)
+            query = text(f"""
+                SELECT id, title, url, summary, category, city, start_date, image_url,
+                       {similarity} AS similarity
+                FROM events
+                WHERE expert_status IS NULL
+                  AND (embedding IS NOT NULL OR image_embedding IS NOT NULL)
+                  AND (summary IS NOT NULL OR category IS NOT NULL)
+                ORDER BY similarity DESC NULLS LAST
+                LIMIT :limit;
+            """)
+            results = conn.execute(
+                query, {**params, "limit": limit}
+            ).mappings().all()
 
     return results
 
@@ -132,31 +149,34 @@ def get_labeling_queue(
     """Очередь карточек для разметки.
 
     Смесь двух частей (по умолчанию 50/50):
-      * актуальный пул — по убыванию близости к профилю эксперта
-        (именно эти события уйдут в выдачу, их метки нужны для оценки);
+      * актуальный пул — по убыванию гибридной близости к профилю эксперта
+        (текст + CLIP-картинка; именно эти события уйдут в выдачу, их метки
+        нужны для оценки);
       * архив/остальное — случайная выборка (нужна для обучения вкуса:
         возраст выставки не важен, важно содержание).
 
     row['in_pool'] — попала ли карточка в актуальный пул,
     row['similarity'] — близость к профилю (None, если лайков ещё нет).
     """
-    profile = calculate_user_profile()
+    text_profile, image_profile = calculate_user_profile()
+    has_profile = text_profile is not None or image_profile is not None
     today_dt = _today_dt(today)
     exclude = "{" + ",".join(str(int(i)) for i in exclude_ids) + "}"
 
     pool_limit = min(max(int(round(limit * pool_ratio)), 0), limit)
     rest_limit = limit - pool_limit
 
-    similarity = (
-        "1 - (embedding <=> CAST(:profile AS vector))" if profile else "NULL"
-    )
+    if has_profile:
+        similarity, sim_params = profile_similarity(
+            text_profile, image_profile
+        )
+    else:
+        similarity, sim_params = "NULL", {}
     pool_order = (
-        "similarity DESC NULLS LAST, " if profile else ""
+        "similarity DESC NULLS LAST, " if has_profile else ""
     ) + "start_date ASC NULLS LAST, id ASC"
 
-    base_params = {"today": today_dt, "exclude": exclude}
-    if profile is not None:
-        base_params["profile"] = profile
+    base_params = {"today": today_dt, "exclude": exclude, **sim_params}
 
     rows = []
 
@@ -169,7 +189,7 @@ def get_labeling_queue(
                                {similarity} AS similarity
                         FROM events
                         WHERE expert_status IS NULL
-                          AND embedding IS NOT NULL
+                          AND (embedding IS NOT NULL OR image_embedding IS NOT NULL)
                           AND id <> ALL(CAST(:exclude AS bigint[]))
                           AND ({_POOL_COND})
                         ORDER BY {pool_order}
@@ -188,7 +208,7 @@ def get_labeling_queue(
                                {similarity} AS similarity
                         FROM events
                         WHERE expert_status IS NULL
-                          AND embedding IS NOT NULL
+                          AND (embedding IS NOT NULL OR image_embedding IS NOT NULL)
                           AND id <> ALL(CAST(:exclude AS bigint[]))
                           AND NOT ({_POOL_COND})
                         ORDER BY random()

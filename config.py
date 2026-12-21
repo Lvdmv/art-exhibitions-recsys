@@ -20,4 +20,7 @@ LLM_MODEL_NAME = "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
 # 1.0 - дизлайки весят столько же, сколько лайки
 DISLIKE_WEIGHT = 0.3
 
+# Вес визуального сходства (CLIP) в гибридном профиле; текст — 1 - вес
+IMAGE_SIMILARITY_WEIGHT = 0.5
+
 
