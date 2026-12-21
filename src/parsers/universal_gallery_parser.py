@@ -188,6 +188,8 @@ def parse_gallery(gallery_config):
         "image_previous_attr", "data-content-cover-bg"
     )
     source_id_attr = gallery_config.get("source_id_attr")
+    single_event = bool(gallery_config.get("single_event"))
+    verify_ssl = gallery_config.get("verify_ssl", True)
     infer_missing_years = bool(gallery_config.get("infer_missing_years"))
     address = gallery_config.get("address")
     pagination_selector = gallery_config.get(
@@ -207,7 +209,12 @@ def parse_gallery(gallery_config):
         visited.add(current_url)
 
         try:
-            response = requests.get(current_url, headers=HEADERS, timeout=20)
+            response = requests.get(
+                current_url,
+                headers=HEADERS,
+                timeout=20,
+                verify=verify_ssl,
+            )
             response.raise_for_status()
         except Exception as e:
             print(f"Ошибка запроса к {name} ({current_url}): {e}")
@@ -222,9 +229,13 @@ def parse_gallery(gallery_config):
         )
 
         # Ищем карточки по селектору из конфига
-        cards = soup.select(card_selector) if card_selector else []
+        if single_event:
+            single_card = soup.select_one(card_selector) if card_selector else soup.body
+            cards = [single_card] if single_card is not None else []
+        else:
+            cards = soup.select(card_selector) if card_selector else []
 
-        if not cards:
+        if not cards and not single_event:
             print(
                 f"Не найдено карточек по селектору '{card_selector}'. "
                 "Пробуем найти ссылки..."
@@ -256,7 +267,10 @@ def parse_gallery(gallery_config):
                     continue
 
                 # Ищем ссылку
-                if source_id_attr:
+                if single_event:
+                    link = current_url
+                    source_id = current_url
+                elif source_id_attr:
                     card_anchor = card.get(source_id_attr)
                     page_url = current_url.split("#", 1)[0]
                     link = (

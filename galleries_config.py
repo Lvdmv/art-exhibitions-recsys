@@ -59,6 +59,23 @@ GALLERIES = [
         "infer_missing_years": True,
         "max_pages": 1,
     },
+    {
+        "name": "hermitage",
+        "display_name": "Государственный Эрмитаж",
+        "base_url": "https://www.hermitagemuseum.org",
+        "exhibitions_path": "/what-s-on/nii",
+        "city": "Санкт-Петербург",
+        "address": "Белый зал, Главный штаб",
+        "single_event": True,
+        # цепочка сертификата сайта не входит в certifi
+        "verify_ssl": False,
+        "card_selector": ".info",
+        "title_selector": "h1",
+        "date_selector": ".info__content aside .table .value",
+        "description_selector": ".info__content .head",
+        "image_selector": ".photo-viewer .large img",
+        "max_pages": 1,
+    },
 ]
 
 # Названия сайтов-источников для показа в выдаче (source -> название)
@@ -118,6 +135,7 @@ VK_GROUPS = [
     {"domain": "arteficegallery22", "display_name": "Галерея Артэфиче"},
     {"domain": "sevcableport", "display_name": "Севкабель Порт"},
     # Кандидаты: museumxx_xxi-Музей искусства Санкт-Петербурга XX-XXI веков,
+    # belaiaraduga-Белая Радуга
 
 ]
 
