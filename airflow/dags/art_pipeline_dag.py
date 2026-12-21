@@ -65,5 +65,27 @@ with DAG(
         bash_command='cd /opt/airflow/project && python -m src.generate_embeddings',
     )
 
+    # Задача 8: CLIP-эмбеддинги афиш
+    generate_image_embeddings = BashOperator(
+        task_id='generate_image_embeddings',
+        bash_command='cd /opt/airflow/project && python -m src.generate_image_embeddings',
+    )
+
+    # Задача 9: Даты с афиш (vision-модель, только актуальный пул)
+    image_dates = BashOperator(
+        task_id='image_dates',
+        bash_command='cd /opt/airflow/project && python -m src.image_dates --pool-only',
+    )
+
     # Определяем порядок выполнения
-    parse_galleries >> parse_vk >> filter_events >> llm_qwen >> llm_deepseek >> cleanup_nulls >> generate_embeddings
+    (
+        parse_galleries
+        >> parse_vk
+        >> filter_events
+        >> llm_qwen
+        >> llm_deepseek
+        >> cleanup_nulls
+        >> generate_embeddings
+        >> generate_image_embeddings
+        >> image_dates
+    )

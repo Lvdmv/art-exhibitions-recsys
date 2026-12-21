@@ -12,4 +12,5 @@ RUN pip install --no-cache-dir \
     sentence-transformers \
     pgvector \
     numpy \
+    pillow \
     vkbottle

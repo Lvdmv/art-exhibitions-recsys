@@ -47,6 +47,17 @@ if __name__ == "__main__":
     # 4. Генерация эмбеддингов
     run_step("src.generate_embeddings", "Генерация эмбеддингов")
 
+    # 5. CLIP-эмбеддинги афиш
+    run_step(
+        "src.generate_image_embeddings",
+        "Генерация CLIP-эмбеддингов афиш",
+    )
 
+    # 6. Даты с афиш через vision-модель (только актуальный пул)
+    run_step(
+        "src.image_dates",
+        "Извлечение дат с афиш",
+        extra_args=["--pool-only"],
+    )
 
     print("\nПАЙПЛАЙН ЗАВЕРШЕН УСПЕШНО!")
