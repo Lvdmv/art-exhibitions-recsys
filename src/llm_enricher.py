@@ -17,6 +17,8 @@ _ALLOWED_CATEGORIES = {
     "Фотография",
     "Другое",
 }
+_LLM_TIMEOUT_SECONDS = 180
+_LLM_NUM_PREDICT = 600
 
 def clean_llm_text(value):
     """Оставляет осмысленную строку от LLM или возвращает None."""
@@ -42,12 +44,12 @@ def clean_summary(value):
 
 def build_update_params(row, extracted):
     """Готовит безопасные поля UPDATE, не затирая существующие данные."""
-    start_val = parse_date(extracted.get("start_date"))
-    end_val = parse_date(extracted.get("end_date"))
+    start_val = row.get("start_date")
     if start_val is None:
-        start_val = row.get("start_date")
+        start_val = parse_date(extracted.get("start_date"))
+    end_val = row.get("end_date")
     if end_val is None:
-        end_val = row.get("end_date")
+        end_val = parse_date(extracted.get("end_date"))
     start_val, end_val = validate_dates(
         start_val, end_val, row["published_at"]
     )
@@ -108,6 +110,7 @@ def extract_with_llm(raw_text: str):
             7. Категорию (category) — выбери ОДНО из: "Современное искусство", "Классика", "Декоративно-прикладное", "Фотография", "Другое".
 
             ВАЖНО: 
+            - Сегодняшняя дата: {datetime.now().date().isoformat()}. Если год не указан, используй ближайший подходящий год, не в прошлом.
             - Весь ответ должен быть строго на РУССКОМ языке.
             - В поле "summary" не должно быть повторов названия (title).
             - В поле "title" не должно быть повторов summary.
@@ -120,14 +123,24 @@ def extract_with_llm(raw_text: str):
             """
 
     try:
-        # Отправляем запрос локальной модели
-        response = ollama.chat(
-            model=config.LLM_MODEL_NAME,
-            messages=[{'role': 'user', 'content': prompt}],
-            format='json'  # Принудительно требуем JSON на выходе
-        )
+        # Отправляем запрос локальной модели с ограничением времени и длины
+        model_name = str(config.LLM_MODEL_NAME)
+        chat_kwargs = {
+            "model": model_name,
+            "messages": [{"role": "user", "content": prompt}],
+            "format": "json",  # Принудительно требуем JSON на выходе
+            "options": {
+                "num_predict": _LLM_NUM_PREDICT,
+                "temperature": 0,
+            },
+        }
+        client = ollama.Client(timeout=_LLM_TIMEOUT_SECONDS)
+        try:
+            response = client.chat(**chat_kwargs)
+        finally:
+            client.close()
 
-        content = response['message']['content']
+        content = response["message"]["content"]
         data = json.loads(content)
         if not isinstance(data, dict):
             print(f"LLM вернула не JSON-объект: {type(data).__name__}")
