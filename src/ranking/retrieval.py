@@ -74,6 +74,7 @@ def _build_pool_sql(with_limit: bool) -> str:
         start_date >= :today
         OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
     )
+      AND (expert_status IS NULL OR expert_status <> 'rejected')
       AND (
         end_date IS NULL
         OR end_date <= start_date + {MAX_EVENT_DURATION_SQL}
@@ -194,6 +195,7 @@ def retrieve_similar_events(event_id: int, limit: int = 10):
             FROM events e
             WHERE e.id <> :id
               AND {available}
+              AND (e.expert_status IS NULL OR e.expert_status <> 'rejected')
             ORDER BY similarity DESC NULLS LAST
             LIMIT :limit
         """)
