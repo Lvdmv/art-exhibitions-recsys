@@ -16,6 +16,7 @@ from typing import Optional, Sequence
 
 from sqlalchemy import text
 
+from config import IMAGE_SIMILARITY_WEIGHT
 from src.database.db import engine
 
 DEFAULT_POOL_SIZE = 50
@@ -25,6 +26,39 @@ ASSUMED_DURATION_SQL = "INTERVAL '1 month'"
 
 # Санити-фильтр для явно битых дат (например, опечатка в годе)
 MAX_EVENT_DURATION_SQL = "INTERVAL '2 years'"
+
+TEXT_SIMILARITY_SQL = "1 - (embedding <=> CAST(:profile AS vector))"
+IMAGE_SIMILARITY_SQL = (
+    "1 - (image_embedding <=> CAST(:image_profile AS vector))"
+)
+
+
+def profile_similarity(text_profile, image_profile):
+    """SQL-выражение сходства события с профилем и параметры для запроса.
+
+    Текстовый (`embedding`) и визуальный (`image_embedding`) профили лежат в
+    разных пространствах, поэтому сходства считаются отдельно и смешиваются
+    с весом IMAGE_SIMILARITY_WEIGHT. Если у события нет одного из векторов,
+    используется доступное сходство; при отсутствии обоих — NULL.
+    """
+    if text_profile is not None and image_profile is not None:
+        weight = IMAGE_SIMILARITY_WEIGHT
+        text_sim = f"({TEXT_SIMILARITY_SQL})"
+        image_sim = f"({IMAGE_SIMILARITY_SQL})"
+        sql = (
+            "CASE "
+            "WHEN embedding IS NOT NULL AND image_embedding IS NOT NULL "
+            f"THEN {1 - weight} * {text_sim} + {weight} * {image_sim} "
+            f"WHEN embedding IS NOT NULL THEN {text_sim} "
+            f"WHEN image_embedding IS NOT NULL THEN {image_sim} "
+            "ELSE NULL END"
+        )
+        return sql, {"profile": text_profile, "image_profile": image_profile}
+    if text_profile is not None:
+        return TEXT_SIMILARITY_SQL, {"profile": text_profile}
+    if image_profile is not None:
+        return IMAGE_SIMILARITY_SQL, {"image_profile": image_profile}
+    return "NULL", {}
 
 
 def _build_pool_sql(with_limit: bool) -> str:
@@ -97,6 +131,71 @@ def effective_end_date(event) -> Optional[datetime]:
     if start is None:
         return None
     return add_month(start)
+
+
+def retrieve_similar_events(event_id: int, limit: int = 10):
+    """Похожие на событие выставки: гибрид текста и CLIP-картинки.
+
+    None — события нет; [] — у события нет эмбеддингов.
+    """
+    with engine.connect() as conn:
+        target = conn.execute(
+            text(
+                "SELECT embedding, image_embedding FROM events WHERE id = :id"
+            ),
+            {"id": event_id},
+        ).mappings().first()
+        if target is None:
+            return None
+
+        has_text = target["embedding"] is not None
+        has_image = target["image_embedding"] is not None
+        if not has_text and not has_image:
+            return []
+
+        params = {"id": event_id, "limit": limit}
+        if has_text:
+            params["target_text"] = target["embedding"]
+        if has_image:
+            params["target_image"] = target["image_embedding"]
+
+        text_sim = "1 - (e.embedding <=> CAST(:target_text AS vector))"
+        image_sim = (
+            "1 - (e.image_embedding <=> CAST(:target_image AS vector))"
+        )
+        if has_text and has_image:
+            weight = IMAGE_SIMILARITY_WEIGHT
+            sim_sql = (
+                "CASE WHEN e.embedding IS NOT NULL AND e.image_embedding IS NOT NULL "
+                f"THEN {1 - weight} * ({text_sim}) + {weight} * ({image_sim}) "
+                f"WHEN e.embedding IS NOT NULL THEN ({text_sim}) "
+                f"WHEN e.image_embedding IS NOT NULL THEN ({image_sim}) END"
+            )
+        elif has_text:
+            sim_sql = text_sim
+        else:
+            sim_sql = image_sim
+
+        if has_text and has_image:
+            available = (
+                "(e.embedding IS NOT NULL OR e.image_embedding IS NOT NULL)"
+            )
+        elif has_text:
+            available = "e.embedding IS NOT NULL"
+        else:
+            available = "e.image_embedding IS NOT NULL"
+
+        sql = text(f"""
+            SELECT e.id, e.title, e.url, e.summary, e.category, e.city,
+                   e.start_date, e.end_date, e.image_url, e.source, e.source_id,
+                   {sim_sql} AS similarity
+            FROM events e
+            WHERE e.id <> :id
+              AND {available}
+            ORDER BY similarity DESC NULLS LAST
+            LIMIT :limit
+        """)
+        return conn.execute(sql, params).mappings().all()
 
 
 def baseline_rank(
