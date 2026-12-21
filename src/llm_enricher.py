@@ -166,7 +166,7 @@ def enrich_with_llm():
     # Берем события, где есть текст, но нет дат (или они мусорные)
     with engine.begin() as conn:
         rows = conn.execute(text("""
-            SELECT id, title, raw_text, published_at,
+            SELECT id, source, title, raw_text, published_at,
                    start_date, end_date,
                    summary, category, address, city
             FROM events
@@ -191,6 +191,8 @@ def enrich_with_llm():
 
         # Отправляем в модель
         extracted = extract_with_llm(raw_text_short)
+        if not extracted and row.get("source") != "vk" and len(raw_text) > len(raw_text_short):
+            extracted = extract_with_llm(raw_text[:1200])
 
         # Если модель поняла, что это не выставка (пустой JSON)
         if not extracted:
