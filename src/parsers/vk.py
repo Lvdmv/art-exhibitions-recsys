@@ -47,6 +47,7 @@ GROUPS = [
     ,"art_mansarda_hud"
     ,"acinspb"
     ,"chemiakin_centre"
+    ,"namegallery"
 
 ]
 
