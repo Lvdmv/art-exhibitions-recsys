@@ -44,6 +44,10 @@ def build_update_params(row, extracted):
     """Готовит безопасные поля UPDATE, не затирая существующие данные."""
     start_val = parse_date(extracted.get("start_date"))
     end_val = parse_date(extracted.get("end_date"))
+    if start_val is None:
+        start_val = row.get("start_date")
+    if end_val is None:
+        end_val = row.get("end_date")
     start_val, end_val = validate_dates(
         start_val, end_val, row["published_at"]
     )
@@ -150,6 +154,7 @@ def enrich_with_llm():
     with engine.begin() as conn:
         rows = conn.execute(text("""
             SELECT id, title, raw_text, published_at,
+                   start_date, end_date,
                    summary, category, address, city
             FROM events
             WHERE raw_text IS NOT NULL 

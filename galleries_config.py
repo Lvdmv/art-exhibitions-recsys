@@ -30,45 +30,76 @@ GALLERIES = [
         "card_selector": "h3.sow-carousel-item-title",  # Ищем заголовки карусели
         "title_selector": None
     },
+    {
+        "name": "sobo",
+        "display_name": "Sobo Gallery",
+        "base_url": "https://sobo.gallery",
+        "exhibitions_path": "/vyistavki/",
+        "city": "Санкт-Петербург",
+        "card_selector": ".cards__list a.cards__item",
+        "title_selector": ".cards__item-title",
+        "date_selector": ".cards__item-date",
+        "description_selector": ".cards__item-introtext",
+        "max_pages": 10,
+    },
 ]
 
 # Названия сайтов-источников для показа в выдаче (source -> название)
 SOURCE_NAMES = {g["name"]: g["display_name"] for g in GALLERIES}
 SOURCE_NAMES["didigallery"] = "DiDi Gallery"
 
+# Единый список VK-сообществ: отсюда же берёт домены парсер,
+# а serving — названия для выдачи.
+VK_GROUPS = [
+    {"domain": "erarta", "display_name": "Эрарта"},
+    {"domain": "garagemca", "display_name": "Музей «Гараж»"},
+    {"domain": "mmoma_art", "display_name": "ММОМА"},
+    {"domain": "winzavod.artcenter", "display_name": "Винзавод"},
+    {"domain": "mythgallery", "display_name": "MYTH Gallery"},
+    {"domain": "trianglegallery", "display_name": "Треугольник"},
+    {"domain": "annanovagallery", "display_name": "Anna Nova"},
+    {"domain": "kuryokhincenter", "display_name": "Центр Курёхина"},
+    {"domain": "gisichgallery", "display_name": "Marina Gisich Gallery"},
+    {
+        "domain": "cpx.art.gallery",
+        "display_name": "Галерея Союза русских художников",
+    },
+    {"domain": "gallery_573", "display_name": "Галерея «573»"},
+    {"domain": "didi_art_gallery", "display_name": "DiDi Gallery"},
+    {"domain": "rosphoto.museum", "display_name": "РОСФОТО"},
+    {"domain": "saray_gallery", "display_name": "Галерея «Сарай»"},
+    {"domain": "boreyartcentr", "display_name": "Галерея Борей"},
+    {"domain": "arts_square_gallery", "display_name": "Arts Square Gallery"},
+    {
+        "domain": "art_exhibitions_spb",
+        "display_name": "Художественные выставки Петербурга",
+    },
+    {
+        "domain": "spb_avangard",
+        "display_name": "Музей петербургского авангарда",
+    },
+    {"domain": "kolhui_svinoe", "display_name": "Свиное рыло"},
+    {"domain": "kgallery_saintp", "display_name": "KGallery"},
+    {"domain": "spb_academy_fine_arts", "display_name": "Академия художеств СПб"},
+    {"domain": "molbertgallery2010", "display_name": "Molbert Gallery"},
+    {"domain": "colorslifegallery", "display_name": "Галерея «Краски жизни»"},
+    {
+        "domain": "nonmuseum",
+        "display_name": "Музей нонконформистского искусства",
+    },
+    {"domain": "artgalleryspb", "display_name": "Галерея на Ломоносова 1"},
+    {"domain": "artmuzaspb", "display_name": "АРТМУЗА"},
+    {"domain": "artgallery1445", "display_name": "Галерея «14/45»"},
+    {"domain": "club_artlife", "display_name": "Галерея «Арт-Лига»"},
+    {"domain": "art_mansarda_hud", "display_name": "Мансарда художника"},
+    {"domain": "acinspb", "display_name": "Арт-Центр «Брусницын»"},
+    {"domain": "chemiakin_centre", "display_name": "Центр Михаила Шемякина"},
+    {"domain": "namegallery", "display_name": "NAMEGALLERY"},
+    {"domain": "sculptorstudio", "display_name": "Мастерская Аникушина"},
+    # Кандидаты: museumxx_xxi, jessicagallery
+]
+
 # Названия VK-сообществ (domain из source_id -> название галереи).
 # Для неизвестных доменов serving покажет сам domain.
-VK_GROUP_NAMES = {
-    "erarta": "Эрарта",
-    "garagemca": "Музей «Гараж»",
-    "mmoma_art": "ММОМА",
-    "winzavod.artcenter": "Винзавод",
-    "mythgallery": "MYTH Gallery",
-    "trianglegallery": "Треугольник",
-    "annanovagallery": "Anna Nova",
-    "kuryokhincenter": "Центр Курёхина",
-    "gisichgallery": "Marina Gisich Gallery",
-    "cpx.art.gallery": "Галерея Союза русских художников",
-    "gallery_573": "Галерея «573»",
-    "didi_art_gallery": "DiDi Gallery",
-    "rosphoto.museum": "РОСФОТО",
-    "saray_gallery": "Галерея «Сарай»",
-    "boreyartcentr": "Галерея Борей",
-    "arts_square_gallery": "Arts Square Gallery",
-    "art_exhibitions_spb": "Художественные выставки Петербурга",
-    "spb_avangard": "Музей петербургского авангарда",
-    "kolhui_svinoe": "Свиное рыло",
-    "kgallery_saintp": "KGallery",
-    "spb_academy_fine_arts": "Академия художеств СПб",
-    "molbertgallery2010": "Molbert Gallery",
-    "colorslifegallery": "Галерея «Краски жизни»",
-    "nonmuseum": "Музей нонконформистского искусства",
-    "artgalleryspb": "Галерея на Ломоносова 1",
-    "artmuzaspb": "АРТМУЗА",
-    "artgallery1445": "Галерея «14/45»",
-    "club_artlife": "Галерея «Арт-Лига»",
-    "art_mansarda_hud": "Мансарда художника",
-    "acinspb": "Арт-Центр «Брусницын»",
-    "chemiakin_centre": "Центр Михаила Шемякина",
-}
+VK_GROUP_NAMES = {g["domain"]: g["display_name"] for g in VK_GROUPS}
 

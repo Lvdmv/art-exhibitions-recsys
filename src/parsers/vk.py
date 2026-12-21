@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 from src.database.db import insert_event, engine
 from src.utils import validate_dates
+from galleries_config import VK_GROUPS
 
 load_dotenv()
 
@@ -14,42 +15,8 @@ VK_TOKEN = os.getenv("VK_ACCESS_TOKEN")
 VK_API_VERSION = "5.199"
 API_URL = "https://api.vk.com/method/wall.get"
 
-# Публичные сообщества галерей и музеев (domain — часть ссылки после vk.com/)
-GROUPS = [
-    "erarta"              # Эрарта
-    ,"garagemca"           # Гараж
-    ,"mmoma_art"        # Московский музей современного искусства
-    ,"winzavod.artcenter"            # Винзавод
-    ,"mythgallery"         # MYTH Gallery
-    ,"trianglegallery"     # Triangle Gallery
-    ,"annanovagallery"    # Anna Nova (в VK)
-    ,"kuryokhincenter"    # Центр Курёхина
-    ,"gisichgallery"      # Марина Гисич (если есть)
-    ,"cpx.art.gallery"     # Союз художников
-    ,"gallery_573"
-    ,"didi_art_gallery"
-    ,"rosphoto.museum"
-    ,"saray_gallery"
-    ,"boreyartcentr"
-    ,"arts_square_gallery"
-    ,"art_exhibitions_spb"
-    ,"spb_avangard"
-    ,"kolhui_svinoe"
-    ,"kgallery_saintp"
-    ,"spb_academy_fine_arts"
-    ,"molbertgallery2010"
-    ,"colorslifegallery"
-    ,"nonmuseum"
-    ,"artgalleryspb"
-    ,"artmuzaspb"
-    ,"artgallery1445"
-    ,"club_artlife"
-    ,"art_mansarda_hud"
-    ,"acinspb"
-    ,"chemiakin_centre"
-    ,"namegallery"
-
-]
+# Домены берём из единого списка VK_GROUPS в galleries_config.py
+GROUPS = [group["domain"] for group in VK_GROUPS]
 
 DATE_RE = re.compile(r"(\d{2})[.\-/](\d{2})[.\-/](\d{4})")
 
