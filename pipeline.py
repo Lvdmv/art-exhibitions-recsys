@@ -29,20 +29,12 @@ if __name__ == "__main__":
     # 2. Фильтрация мусора
     run_step("src.filter_events", "Фильтрация мусора (навигация, аудиогиды)")
 
-    # 3. LLM-обогащение (сначала быстрая модель, потом умная)
+    # 3. LLM-обогащение
     run_step(
         "src.llm_enricher",
         "LLM-обогащение (Qwen 2.5)",
         extra_args=["modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"]
     )
-    run_step(
-        "src.llm_enricher",
-        "LLM-обогащение (DeepSeek для сложных случаев)",
-        extra_args=["deepseek-r1:7b"]
-    )
-
-    # 3.5. Очистка записей, которые не смогли обработать LLM
-    run_step("src.cleanup_nulls", "Очистка записей без данных от LLM")
 
     # 4. Генерация эмбеддингов
     run_step("src.generate_embeddings", "Генерация эмбеддингов")
