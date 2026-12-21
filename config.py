@@ -2,6 +2,15 @@
 EMBEDDING_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 EMBEDDING_DIM = 384
 
+# Визуальные эмбеддинги афиш: CLIP, размерность 512.
+# Текстовый embedding выше остаётся отдельным — пространства не смешиваем.
+IMAGE_EMBEDDING_MODEL_NAME = "openai/clip-vit-base-patch32"
+IMAGE_EMBEDDING_DIM = 512
+
+# Vision-модель для чтения дат с афиш (Ollama, нужна отдельная от текстовой Qwen).
+VISION_MODEL_NAME = "qwen2.5vl:7b"
+IMAGE_DATES_MIN_CONFIDENCE = 0.6
+
 # Модель для LLM-обогащения (извлечение дат, категорий и т.д.)
 #LLM_MODEL_NAME = 'deepseek-r1:7b'
 LLM_MODEL_NAME = "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
