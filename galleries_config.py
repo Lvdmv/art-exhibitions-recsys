@@ -113,7 +113,12 @@ VK_GROUPS = [
     {"domain": "chemiakin_centre", "display_name": "Центр Михаила Шемякина"},
     {"domain": "namegallery", "display_name": "NAMEGALLERY"},
     {"domain": "sculptorstudio", "display_name": "Мастерская Аникушина"},
-    # Кандидаты: museumxx_xxi, jessicagallery
+    {"domain": "museumxx_xxi", "display_name": "Музей искусства Санкт-Петербурга XX-XXI веков"},
+    {"domain": "jessicagallery", "display_name": "Галерея Джессика"},
+    {"domain": "arteficegallery22", "display_name": "Галерея Артэфиче"},
+    {"domain": "sevcableport", "display_name": "Севкабель Порт"},
+    # Кандидаты: museumxx_xxi-Музей искусства Санкт-Петербурга XX-XXI веков,
+
 ]
 
 # Названия VK-сообществ (domain из source_id -> название галереи).
