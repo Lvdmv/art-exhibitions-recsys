@@ -18,6 +18,40 @@ HEADERS = {
 _DATE_TOKEN_RE = re.compile(
     r"(?<!\d)(?:\d{1,2}\.\d{1,2}\.\d{2,4}|\d{4}-\d{2}-\d{2})(?!\d)"
 )
+_RU_DATE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s+("
+    r"января|январь|февраля|февраль|марта|март|апреля|апрель|"
+    r"мая|май|июня|июнь|июля|июль|августа|август|"
+    r"сентября|сентябрь|октября|октябрь|ноября|ноябрь|"
+    r"декабря|декабрь"
+    r")(?:\s+(\d{4}))?"
+)
+_RU_MONTHS = {
+    "января": 1,
+    "январь": 1,
+    "февраля": 2,
+    "февраль": 2,
+    "марта": 3,
+    "март": 3,
+    "апреля": 4,
+    "апрель": 4,
+    "мая": 5,
+    "май": 5,
+    "июня": 6,
+    "июнь": 6,
+    "июля": 7,
+    "июль": 7,
+    "августа": 8,
+    "август": 8,
+    "сентября": 9,
+    "сентябрь": 9,
+    "октября": 10,
+    "октябрь": 10,
+    "ноября": 11,
+    "ноябрь": 11,
+    "декабря": 12,
+    "декабрь": 12,
+}
 
 
 def is_url_exists(url: str) -> bool:
@@ -48,10 +82,81 @@ def _parse_date_token(token: str):
         return None
 
 
-def parse_date_range(value: str):
+def _parse_ru_date_tokens(value: str):
+    tokens = []
+    for match in _RU_DATE_RE.finditer(value.lower()):
+        day = int(match.group(1))
+        month = _RU_MONTHS[match.group(2)]
+        year = int(match.group(3)) if match.group(3) else None
+        tokens.append((day, month, year))
+    return tokens
+
+
+def _safe_date(year, month, day):
+    try:
+        return datetime(year, month, day)
+    except ValueError:
+        return None
+
+
+def _resolve_ru_date_range(tokens, infer_missing_years, previous_start):
+    day1, month1, year1 = tokens[0]
+    day2, month2, year2 = tokens[1] if len(tokens) > 1 else (None, None, None)
+
+    if year1 is not None:
+        start_year = year1
+    elif year2 is not None:
+        start_year = year2
+        if (month1, day1) > (month2, day2):
+            start_year -= 1
+    elif infer_missing_years:
+        if previous_start is not None:
+            start_year = previous_start.year
+            if (month1, day1) > (
+                previous_start.month,
+                previous_start.day,
+            ):
+                start_year -= 1
+        else:
+            start_year = datetime.now().year
+    else:
+        return None, None
+
+    start = _safe_date(start_year, month1, day1)
+    if start is None:
+        return None, None
+    if day2 is None:
+        return start, None
+
+    if year2 is not None:
+        end_year = year2
+    else:
+        end_year = start_year
+        if (month2, day2) < (month1, day1):
+            end_year += 1
+
+    end = _safe_date(end_year, month2, day2)
+    if end is None or end < start:
+        return start, None
+    return start, end
+
+
+def parse_date_range(
+    value: str,
+    infer_missing_years: bool = False,
+    previous_start=None,
+):
     """Разбирает диапазон вида '20.12.26-24.01.27' в start/end."""
     if not value:
         return None, None
+
+    ru_tokens = _parse_ru_date_tokens(value)
+    if ru_tokens:
+        return _resolve_ru_date_range(
+            ru_tokens,
+            infer_missing_years,
+            previous_start,
+        )
 
     tokens = _DATE_TOKEN_RE.findall(value)
     if not tokens:
@@ -78,6 +183,13 @@ def parse_gallery(gallery_config):
     date_selector = gallery_config.get("date_selector")
     description_selector = gallery_config.get("description_selector")
     image_selector = gallery_config.get("image_selector", "img")
+    image_previous_selector = gallery_config.get("image_previous_selector")
+    image_previous_attr = gallery_config.get(
+        "image_previous_attr", "data-content-cover-bg"
+    )
+    source_id_attr = gallery_config.get("source_id_attr")
+    infer_missing_years = bool(gallery_config.get("infer_missing_years"))
+    address = gallery_config.get("address")
     pagination_selector = gallery_config.get(
         "pagination_selector", "link[rel='next']"
     )
@@ -87,6 +199,7 @@ def parse_gallery(gallery_config):
     current_url = start_url
     visited = set()
     total_saved = 0
+    last_start_date = None
 
     for page_number in range(1, max_pages + 1):
         if not current_url or current_url in visited:
@@ -143,11 +256,22 @@ def parse_gallery(gallery_config):
                     continue
 
                 # Ищем ссылку
-                link_tag = card if card.name == "a" else card.find("a", href=True)
-                if not link_tag or not link_tag.get("href"):
-                    link = page_base
+                if source_id_attr:
+                    card_anchor = card.get(source_id_attr)
+                    page_url = current_url.split("#", 1)[0]
+                    link = (
+                        f"{page_url}#{card_anchor}" if card_anchor else page_url
+                    )
+                    source_id = link
                 else:
-                    link = urljoin(page_base, link_tag["href"])
+                    link_tag = card if card.name == "a" else card.find(
+                        "a", href=True
+                    )
+                    if not link_tag or not link_tag.get("href"):
+                        link = page_base
+                    else:
+                        link = urljoin(page_base, link_tag["href"])
+                    source_id = link
 
                 # Фильтр для Шемякина: оставляем только выставки
                 if name == "shemyakin":
@@ -170,12 +294,29 @@ def parse_gallery(gallery_config):
                             image_url = urljoin(page_base, val)
                             break
 
+                if not image_url and image_previous_selector:
+                    prev_sibling = card.find_previous_sibling()
+                    if prev_sibling is not None:
+                        prev_img = prev_sibling.select_one(
+                            image_previous_selector
+                        )
+                        if prev_img:
+                            val = prev_img.get(image_previous_attr)
+                            if val:
+                                image_url = urljoin(page_base, val)
+
                 # Даты и описание берём из карточки, если заданы селекторы
                 date_text = ""
                 start_date, end_date = None, None
                 if date_selector:
                     date_text = _node_text(card.select_one(date_selector))
-                    start_date, end_date = parse_date_range(date_text)
+                    start_date, end_date = parse_date_range(
+                        date_text,
+                        infer_missing_years=infer_missing_years,
+                        previous_start=last_start_date,
+                    )
+                    if start_date is not None:
+                        last_start_date = start_date
 
                 description = None
                 raw_parts = [title]
@@ -189,20 +330,20 @@ def parse_gallery(gallery_config):
                 if date_text:
                     raw_parts.append(date_text)
 
-                if is_url_exists(link):
+                if is_url_exists(source_id):
                     continue
 
                 # Сохраняем в базу
                 insert_event(
                     {
                         "source": name,
-                        "source_id": link,
+                        "source_id": source_id,
                         "title": title[:500],
                         "description": description,
                         "start_date": start_date,
                         "end_date": end_date,
                         "city": city,
-                        "address": None,
+                        "address": address,
                         "url": link,
                         "raw_text": "\n".join(raw_parts),
                         "image_url": image_url,

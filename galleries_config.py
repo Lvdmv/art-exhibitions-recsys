@@ -42,6 +42,23 @@ GALLERIES = [
         "description_selector": ".cards__item-introtext",
         "max_pages": 10,
     },
+    {
+        "name": "matissclub",
+        "display_name": "Матисс Клуб",
+        "base_url": "https://matissclub.ru",
+        "exhibitions_path": "/news",
+        "city": "Санкт-Петербург",
+        "address": "Никольская пл., 6",
+        "card_selector": "#allrecords > .t-rec[data-record-type='33']",
+        "title_selector": ".t017__title",
+        "date_selector": ".t017__uptitle",
+        "description_selector": ".t017__descr",
+        "source_id_attr": "id",
+        "image_previous_selector": "[data-content-cover-bg]",
+        "image_previous_attr": "data-content-cover-bg",
+        "infer_missing_years": True,
+        "max_pages": 1,
+    },
 ]
 
 # Названия сайтов-источников для показа в выдаче (source -> название)
