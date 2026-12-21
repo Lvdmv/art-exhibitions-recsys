@@ -429,6 +429,9 @@ async def fallback_text_handler(message: Message):
 
 if __name__ == "__main__":
     import sys
+    from src.bot.single_instance import acquire_bot_lock, configure_stdio
+
+    configure_stdio()
 
     if "--test-photo" in sys.argv:
         if len(sys.argv) > 2:
@@ -436,5 +439,9 @@ if __name__ == "__main__":
         else:
             print("Использование: python -m src.bot.vk_recs_bot --test-photo <peer_id>")
     else:
-        print("🚀 VK бот разметки запущен...")
+        group_id = acquire_bot_lock(TOKEN, "vk_recs_bot")
+        print(
+            f"🚀 VK бот разметки запущен... "
+            f"(сообщество {group_id}, PID {os.getpid()})"
+        )
         bot.run()

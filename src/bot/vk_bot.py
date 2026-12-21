@@ -352,6 +352,9 @@ async def refresh_text_handler(message: Message):
 
 if __name__ == "__main__":
     import sys
+    from src.bot.single_instance import acquire_bot_lock, configure_stdio
+
+    configure_stdio()
 
     if "--preview" in sys.argv:
         pages = build_pages(get_top_events())
@@ -360,5 +363,9 @@ if __name__ == "__main__":
             print(f"\n===== страница {i}/{len(pages)} ({len(page['text'])} симв.) =====")
             print(page["text"])
     else:
-        print("🚀 VK бот выдачи запущен...")
+        group_id = acquire_bot_lock(TOKEN, "vk_bot")
+        print(
+            f"🚀 VK бот выдачи запущен... "
+            f"(сообщество {group_id}, PID {os.getpid()})"
+        )
         bot.run()
