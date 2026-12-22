@@ -298,16 +298,11 @@ async def start_button_handler(message: Message):
         return
     state = _get_state(message.peer_id)
     async with state["lock"]:
-        # если очередь уже есть — не сбрасываем, чтобы не было дублей
-        if state["queue"] and state["index"] < len(state["queue"]):
-            already_running = True
-        else:
+        # если очередь уже есть — не сбрасываем, чтобы не было дублей,
+        # но текущую карточку пришлём заново с её клавиатурой
+        if not state["queue"] or state["index"] >= len(state["queue"]):
             state["queue"] = []
             state["index"] = 0
-            already_running = False
-    if already_running:
-        await message.answer("Разметка уже идёт выше 👆", random_id=_rand_id())
-        return
     await send_current_event(message.peer_id)
 
 
