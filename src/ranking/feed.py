@@ -1,0 +1,577 @@
+"""Персональная выдача для бота (5 карточек за раз).
+
+Два режима:
+  * cold_start — у пользователя ещё нет click/like: сортировка по
+    популярности у эксперта (like с user_id=EXPERT_USER_ID) и дате начала;
+  * content_based — усредняем embedding (MiniLM) и image_embedding (CLIP)
+    событий, по которым были click/like, и сортируем по гибридному сходству
+    (как в retrieval.py), затем по актуальности.
+
+Пул: только актуальные события с текстовым эмбеддингом, без rejected и
+мусора/дублей (используются фильтры и дедупликация из serving.py, сам
+serving.py не меняется). Город по умолчанию — Санкт-Петербург.
+"""
+
+import re
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+
+import numpy as np
+from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
+
+from src.database.db import engine
+from src.ranking.retrieval import profile_similarity
+from src.ranking.serving import (
+    _aliases_of,
+    _duplicate_priority,
+    _is_dated_vk_post,
+    _is_llm_garbage,
+    _quoted_titles,
+    _source_group_key,
+    gallery_name,
+    normalize_title,
+)
+
+# Эксперт, чьи лайки используются как «популярность» в cold-start.
+# Личные лайки 1602713 в глобальные предпочтения не попадают.
+EXPERT_USER_ID = 313006830
+
+DEFAULT_CITY = "Санкт-Петербург"
+
+# Актуальный пул для выдачи: идёт сейчас (end_date >= NOW()) или началось
+# не раньше чем 7 дней назад.
+ACTUAL_POOL_SQL = (
+    "(e.end_date >= NOW() OR e.start_date >= NOW() - INTERVAL '7 days')"
+)
+
+# Веса сигналов для content-based профиля: like — явный интерес,
+# click — слабее. Click по карточке без афиши и с коротким/пустым
+# описанием считаем шумным и не учитываем.
+LIKE_WEIGHT = 4.0
+CLICK_WEIGHT = 1.0
+CLICK_MIN_SUMMARY_LEN = 80
+
+
+_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё-]*")
+
+# Слова в заголовках, которые не являются именами художников.
+_NAME_STOPWORDS = {
+    "выставка",
+    "выставки",
+    "выставке",
+    "выставку",
+    "выставкой",
+    "галерея",
+    "галереи",
+    "галерее",
+    "галерею",
+    "ретроспектива",
+    "ретроспективы",
+    "персональная",
+    "персональной",
+    "открытие",
+    "вернисаж",
+    "продление",
+    "анонс",
+    "проект",
+    "проекта",
+    "цикл",
+    "циклы",
+}
+
+
+def _to_date(value) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    return value
+
+
+def _date_range(event) -> tuple[date, date] | None:
+    start = _to_date(event.get("start_date")) or _to_date(
+        event.get("image_start_date")
+    )
+    end = _to_date(event.get("end_date")) or _to_date(
+        event.get("image_end_date")
+    )
+    if start is None and end is None:
+        return None
+    if end is None:
+        end = start + timedelta(days=31)
+    if start is None:
+        start = end
+    return start, end
+
+
+def _artist_name_keys(title) -> set[tuple[str, str]]:
+    """Пары «имя фамилия» из заголовка в виде стеммов.
+
+    Стеммим до 5 символов, чтобы «Николай Сажин» и «Николая Сажина»
+    давали один и тот же ключ.
+    """
+    words = _WORD_RE.findall(str(title or ""))
+    keys: set[tuple[str, str]] = set()
+    prev_stem = None
+    for word in words:
+        lower = word.lower().replace("ё", "е")
+        if (
+            word[0].isupper()
+            and len(lower) >= 3
+            and lower not in _NAME_STOPWORDS
+        ):
+            stem = lower[:5]
+            if prev_stem is not None:
+                keys.add((prev_stem, stem))
+            prev_stem = stem
+        else:
+            prev_stem = None
+    return keys
+
+
+def _dedupe_titles_excluding(events, exclude_ids: set[int]):
+    """dedupe_events из serving.py с сохранением факта исключения группы.
+
+    Если хотя бы один дубль уже показан/пользователь с ним
+    взаимодействовал, представитель группы помечается _hidden и
+    скрывается после всех ступеней дедупликации.
+    """
+    groups: dict[str, list] = defaultdict(list)
+    for event in events:
+        key = normalize_title(event.get("title")) or f"id:{event.get('id')}"
+        groups[key].append(event)
+
+    result = []
+    for group_events in groups.values():
+        best = max(group_events, key=_duplicate_priority)
+        if any(
+            int(event["id"]) in exclude_ids
+            or event.get("_hidden")
+            for event in group_events
+        ):
+            best["_hidden"] = True
+        result.append(best)
+    return result
+
+
+def _dedupe_referenced_posts_excluding(
+    events, exclude_ids: set[int]
+):
+    """dedupe_referenced_posts из serving.py с сохранением _hidden."""
+    groups: dict[str, list] = defaultdict(list)
+    for event in events:
+        groups[_source_group_key(event)].append(event)
+
+    result = []
+    for group_events in groups.values():
+        ordered = sorted(
+            group_events, key=_duplicate_priority, reverse=True
+        )
+        clusters: list[dict] = []
+        alias_owner: dict[str, int] = {}
+        for event in ordered:
+            ignored = {
+                normalize_title(gallery_name(event)),
+                normalize_title(
+                    (event.get("source_id") or "").split(":", 1)[0]
+                ),
+            }
+            raw_text = " ".join(
+                str(event.get(key) or "")
+                for key in ("title", "raw_text", "summary")
+            )
+            references = _quoted_titles(raw_text)
+            normalized_raw = normalize_title(raw_text)
+
+            is_hidden = bool(event.get("_hidden")) or (
+                int(event["id"]) in exclude_ids
+            )
+            owner_idx = None
+            for alias, idx in alias_owner.items():
+                if alias in references or (
+                    len(alias) >= 8 and alias in normalized_raw
+                ):
+                    owner_idx = idx
+                    break
+            if owner_idx is not None:
+                clusters[owner_idx]["hidden"] = (
+                    clusters[owner_idx]["hidden"] or is_hidden
+                )
+                continue
+
+            cluster = {
+                "event": event,
+                "hidden": is_hidden,
+            }
+            idx = len(clusters)
+            clusters.append(cluster)
+            for alias in _aliases_of(event, ignored):
+                alias_owner.setdefault(alias, idx)
+
+        for cluster in clusters:
+            if cluster["hidden"]:
+                cluster["event"]["_hidden"] = True
+            result.append(cluster["event"])
+    return result
+
+
+def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
+    """Схлопывает посты одного сообщества об одной выставке одного художника.
+
+    Правило: та же галерея/сообщество, пересекаются даты и в заголовках
+    есть общее имя художника. Оставляем событие с приоритетом
+    serving._duplicate_priority (сайт, наличие end_date, свежесть).
+    Вся группа дублей скрывается, если какой-то её участник скрыт/в exclude.
+    """
+    exclude_ids = exclude_ids or set()
+    groups: dict[str, list] = defaultdict(list)
+    for event in events:
+        groups[_source_group_key(event)].append(event)
+
+    result = []
+    for group_events in groups.values():
+        ordered = sorted(
+            group_events, key=_duplicate_priority, reverse=True
+        )
+        # [artists, date_range, event, hidden]
+        kept: list[list] = []
+        for event in ordered:
+            artists = _artist_name_keys(event.get("title"))
+            date_range = _date_range(event)
+            is_hidden = bool(event.get("_hidden")) or (
+                int(event["id"]) in exclude_ids
+            )
+            matched = None
+            if artists and date_range is not None:
+                for cluster in kept:
+                    other_artists, other_range = cluster[0], cluster[1]
+                    if not artists & other_artists or other_range is None:
+                        continue
+                    if (
+                        date_range[0] <= other_range[1]
+                        and other_range[0] <= date_range[1]
+                    ):
+                        matched = cluster
+                        break
+            if matched is not None:
+                matched[3] = matched[3] or is_hidden
+                continue
+            kept.append([artists, date_range, event, is_hidden])
+        for cluster in kept:
+            event = cluster[2]
+            if cluster[3]:
+                event.pop("_hidden", None)
+                continue
+            event.pop("_hidden", None)
+            result.append(event)
+    return result
+
+
+def _as_vector(value):
+    """pgvector может прийти строкой JSON или уже списком."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        import json
+
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+
+def _click_weight(row) -> float:
+    """Вес click: шумный клик по «пустой» карточке (без картинки и
+    короткого описания) не учитываем, обычный click весит меньше like."""
+    meta = row.get("meta")
+    if isinstance(meta, str):
+        import json
+
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+
+    has_image = meta.get("has_image")
+    if has_image is None:
+        has_image = bool(str(row.get("image_url") or "").strip())
+
+    summary = str(row.get("summary") or "").strip()
+    summary_len = meta.get("summary_len")
+    if summary_len is None:
+        summary_len = len(summary)
+    try:
+        summary_len = int(summary_len)
+    except (TypeError, ValueError):
+        summary_len = 0
+
+    # Карточка была содержательной, если была афиша или достаточно
+    # длинное описание; иначе click мог быть просто «что это?».
+    if has_image or summary_len >= CLICK_MIN_SUMMARY_LEN:
+        return CLICK_WEIGHT
+    return 0.0
+
+
+def _load_positive_profile(user_id: int):
+    """Взвешенные средние text/image-векторы по click/like пользователя.
+
+    like весит LIKE_WEIGHT, click — CLICK_WEIGHT; шумные click по пустым
+    карточкам отбрасываются. Возвращает (has_positive, text, image).
+    """
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("""
+                SELECT ui.action, ui.meta,
+                       e.embedding AS text_vec,
+                       e.image_embedding AS image_vec,
+                       e.image_url, e.summary
+                FROM user_interactions ui
+                JOIN events e ON e.id = ui.event_id
+                WHERE ui.user_id = :user_id
+                  AND ui.action IN ('click', 'like')
+            """),
+            {"user_id": int(user_id)},
+        ).mappings().all()
+
+    text_acc = None
+    text_weight = 0.0
+    image_acc = None
+    image_weight = 0.0
+    meaningful = 0
+
+    for row in rows:
+        action = row["action"]
+        if action == "like":
+            weight = LIKE_WEIGHT
+        elif action == "click":
+            weight = _click_weight(row)
+        else:
+            continue
+        if weight <= 0:
+            continue
+        meaningful += 1
+
+        text_vec = _as_vector(row["text_vec"])
+        if text_vec is not None:
+            arr = np.asarray(text_vec, dtype=float)
+            text_acc = arr * weight if text_acc is None else text_acc + arr * weight
+            text_weight += weight
+        image_vec = _as_vector(row["image_vec"])
+        if image_vec is not None:
+            arr = np.asarray(image_vec, dtype=float)
+            image_acc = arr * weight if image_acc is None else image_acc + arr * weight
+            image_weight += weight
+
+    text_profile = (
+        (text_acc / text_weight).tolist()
+        if text_acc is not None and text_weight > 0
+        else None
+    )
+    image_profile = (
+        (image_acc / image_weight).tolist()
+        if image_acc is not None and image_weight > 0
+        else None
+    )
+    return meaningful > 0, text_profile, image_profile
+
+
+def _load_interacted_event_ids(user_id: int) -> set[int]:
+    with engine.connect() as conn:
+        return {
+            int(row[0])
+            for row in conn.execute(
+                text(
+                    "SELECT event_id FROM user_interactions "
+                    "WHERE user_id = :user_id"
+                ),
+                {"user_id": int(user_id)},
+            )
+        }
+
+
+def _fetch_candidates(
+    user_id: int,
+    text_profile,
+    image_profile,
+    exclude_ids: set[int],
+    city: str,
+    expert_id: int = EXPERT_USER_ID,
+):
+    if text_profile is not None or image_profile is not None:
+        mode = "content_based"
+        similarity, sim_params = profile_similarity(
+            text_profile, image_profile
+        )
+        order_sql = (
+            "similarity DESC NULLS LAST, "
+            "COALESCE(e.end_date, e.start_date + INTERVAL '1 month') "
+            "ASC NULLS LAST, e.id ASC"
+        )
+    else:
+        mode = "cold_start"
+        similarity, sim_params = "NULL::double precision", {}
+        order_sql = (
+            "expert_likes DESC, "
+            "e.start_date ASC NULLS LAST, e.id ASC"
+        )
+
+    exclude_set = {int(i) for i in exclude_ids}
+    params = {
+        "city": city,
+        "expert_id": int(expert_id),
+        **sim_params,
+    }
+
+    sql = text(f"""
+        SELECT e.id, e.title, e.url, e.summary, e.category,
+               e.city, e.address, e.start_date, e.end_date, e.image_url,
+               e.vk_photo_attachment,
+               e.source, e.source_id, e.raw_text, e.published_at,
+               e.image_start_date, e.image_end_date, e.image_dates_text,
+               {similarity} AS similarity,
+               COALESCE(pop.likes, 0) AS expert_likes
+        FROM events e
+        LEFT JOIN (
+            SELECT event_id, count(*) AS likes
+            FROM user_interactions
+            WHERE user_id = :expert_id
+              AND action = 'like'
+            GROUP BY event_id
+        ) pop ON pop.event_id = e.id
+        WHERE e.embedding IS NOT NULL
+          AND (e.expert_status IS NULL OR e.expert_status <> 'rejected')
+          AND {ACTUAL_POOL_SQL}
+          AND (
+              e.end_date IS NULL
+              OR e.end_date <= e.start_date + INTERVAL '2 years'
+          )
+          AND (
+              e.city = :city
+              OR (:city = 'Санкт-Петербург' AND e.city = 'СПб')
+          )
+        ORDER BY {order_sql}
+    """)
+
+    with engine.connect() as conn:
+        events = [
+            dict(row)
+            for row in conn.execute(sql, params).mappings().all()
+        ]
+
+    events = [
+        event
+        for event in events
+        if not _is_llm_garbage(event) and _is_dated_vk_post(event)
+    ]
+    # Те же ступени дедупликации, что и в serving.get_actual_events(),
+    # плюс fuzzy-схлопывание одной выставки одного художника в галерее.
+    # Дедуп идёт по всему пулу: если показан/открыт один дубль, вся его
+    # группа исчезает из следующих батчей.
+    events = _dedupe_titles_excluding(events, exclude_set)
+    events = _dedupe_referenced_posts_excluding(events, exclude_set)
+    events = dedupe_same_artist(events, exclude_set)
+
+    if mode == "content_based":
+        events.sort(
+            key=lambda event: (
+                0 if event.get("similarity") is not None else 1,
+                -(
+                    float(event["similarity"])
+                    if event.get("similarity") is not None
+                    else 0.0
+                ),
+                0 if event.get("start_date") is not None else 1,
+                event.get("start_date") or datetime.max,
+                event.get("id") or 0,
+            )
+        )
+    else:
+        events.sort(
+            key=lambda event: (
+                -int(event.get("expert_likes") or 0),
+                0 if event.get("start_date") is not None else 1,
+                event.get("start_date") or datetime.max,
+                event.get("id") or 0,
+            )
+        )
+
+    return mode, events
+
+
+def get_feed(
+    user_id: int,
+    limit: int = 5,
+    exclude_ids=(),
+    city: str = DEFAULT_CITY,
+) -> dict:
+    """Персональная подборка: {"mode": ..., "events": [...]}."""
+    has_positive, text_profile, image_profile = _load_positive_profile(
+        user_id
+    )
+    if not has_positive or (
+        text_profile is None and image_profile is None
+    ):
+        text_profile = None
+        image_profile = None
+
+    exclude = _load_interacted_event_ids(user_id)
+    exclude.update(int(i) for i in exclude_ids)
+
+    mode, events = _fetch_candidates(
+        user_id,
+        text_profile,
+        image_profile,
+        exclude,
+        city=city,
+    )
+    return {
+        "mode": mode,
+        "events": events[: max(int(limit), 0)],
+        "total_candidates": len(events),
+    }
+
+
+def save_photo_attachment(event_id: int, attachment: str) -> None:
+    """Сохраняет attachment фото в events.vk_photo_attachment.
+
+    Заполняется только если поле ещё пустое: повторные загрузки не
+    должны затирать уже работающий attachment.
+    """
+    if not attachment:
+        return
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text("""
+                    UPDATE events
+                    SET vk_photo_attachment = :attachment
+                    WHERE id = :event_id
+                      AND (vk_photo_attachment IS NULL
+                           OR vk_photo_attachment = '')
+                """),
+                {"event_id": int(event_id), "attachment": attachment},
+            )
+    except SQLAlchemyError as e:
+        print(
+            f"feed: не удалось сохранить vk_photo_attachment "
+            f"event={event_id}: {e}"
+        )
+
+
+def get_event_announce(event_id: int) -> dict | None:
+    """Данные события для ответа на «Читать анонс»."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text("""
+                SELECT id, title, url, image_url, summary, category,
+                       city, address, start_date, end_date, source, source_id
+                FROM events
+                WHERE id = :event_id
+            """),
+            {"event_id": int(event_id)},
+        ).mappings().first()
+    return dict(row) if row else None
