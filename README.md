@@ -152,6 +152,10 @@ python -m src.bot.vk_recs_bot
 
 Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса не могут одновременно использовать один токен в long-poll. Повторный запуск бота с тем же токеном блокируется loopback-портом.
 
+Бот выдачи присылает по одной карточке за сообщение (с афишей, если есть `image_url`) и кнопками «Читать анонс» (`click` + короткий ответ со ссылкой), «❤️ Нравится» (`like`), «Пропустить» (`skip`), «Следующая» и «🔄 Обновить». Новая карточка приходит только по явному нажатию «Следующая» (сессионные `exclude_ids`, без повторов) или «🔄 Обновить» (сброс очереди и пересчёт выдачи); like/skip только пишутся в `user_interactions` с `source='vk_bot'` и показывают snackbar, а click сохраняет контекст `meta` (`has_image`/`has_summary`/`summary_len`). Выдача (`src/ranking/feed.py::get_feed`) работает по актуальному пулу СПб: при отсутствии click/like — cold-start по лайкам эксперта и дате начала, иначе — content-based по среднему текстовому и CLIP-профилю пользователя (`like` весит 4, `click` — 1; шумные click по карточкам без афиши и короткого описания не учитываются). Фото: attachment кэшируется в `events.vk_photo_attachment` после первой успешной загрузки и дальше отправляется сразу без скачивания; на скачивание+загрузку карточка ждёт не больше 2.5 с, иначе уходит без фото, а загрузка догружается в фоне и заполняет кэш. Синхронные вызовы БД/NumPy в async-хендлерах выполняются через `asyncio.to_thread`. Предпросмотр: `python -m src.bot.vk_bot --preview [USER_ID]`.
+
+Очередь разметки берёт только LLM-обогащённые записи (`embedding IS NOT NULL`), применяет фильтры качества выдачи (`_is_llm_garbage`, `_is_dated_vk_post`), исключает дубли уже размеченных событий и схлопывает одноимённые/ссылающиеся на одну выставку посты. Как и в боте выдачи, attachment фото кэшируется в БД (`events.vk_recs_photo_attachment`, отдельно из-за другого токена/сообщества): повторный показ отправляет фото сразу, а на скачивание+загрузку карточка ждёт не больше 1.5 с, иначе уходит без фото с фоновой догрузкой; синхронные вызовы БД/NumPy вынесены в `asyncio.to_thread`.
+
 ---
 
 ## ⚙️ Пайплайн
@@ -199,6 +203,22 @@ python -m src.generate_image_embeddings --retry-errors
 ```
 
 Текстовый `embedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384) и визуальный `image_embedding` (`openai/clip-vit-base-patch32`, 512) хранятся и используются раздельно. Ошибки скачивания/обработки картинок пишутся в `image_embedding_error` и не останавливают этап.
+
+---
+
+## 👥 Обратная связь пользователей
+
+Экспертная разметка хранится в `events.expert_status` (`liked`/`skipped`/`rejected`). Для будущих пользовательских сценариев добавлена отдельная таблица `user_interactions`:
+
+* поля: `user_id`, `event_id`, `action` (`view`/`click`/`like`/`skip`/`open_url`), `source` (канал: `vk_bot`/`vk_recs_bot`), `created_at`, `meta` (JSONB-контекст действия, например `has_image`/`has_summary` для `click`);
+* `UNIQUE(user_id, event_id, action)` — повторное действие обновляет `created_at` и `source`;
+* `src/feedback.py::log_interaction(user_id, event_id, action, source)` пишет действие; бот разметки дублирует свои like/skip с `source='vk_recs_bot'`;
+* миграция накопленных экспертных меток (`user_id` берётся из `labeled_by`, а для старых записей с пустым `labeled_by` — указанный при запуске id):
+
+```bash
+python -m src.feedback --migrate-expert <VK_USER_ID> --dry-run
+python -m src.feedback --migrate-expert <VK_USER_ID>
+```
 
 ---
 

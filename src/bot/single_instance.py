@@ -11,6 +11,7 @@ import hashlib
 import os
 import socket
 import sys
+import time
 
 import requests
 
@@ -31,20 +32,38 @@ def configure_stdio() -> None:
             pass
 
 
-def resolve_group_id(token: str, api_version: str = "5.199") -> int:
-    """Определяет id сообщества по токену через groups.getById."""
-    try:
-        response = requests.get(
-            "https://api.vk.com/method/groups.getById",
-            params={"access_token": token, "v": api_version},
-            timeout=10,
-        )
-        response.raise_for_status()
-        data = response.json()
-    except Exception as exc:
+def resolve_group_id(
+    token: str,
+    api_version: str = "5.199",
+    attempts: int = 3,
+    timeout: int = 20,
+) -> int:
+    """Определяет id сообщества по токену через groups.getById.
+
+    VK API периодически отвечает с таймаутом — делаем несколько попыток,
+    чтобы бот не падал на старте из-за разового сетевого сбоя.
+    """
+    last_exc = None
+    data = None
+    for attempt in range(1, attempts + 1):
+        try:
+            response = requests.get(
+                "https://api.vk.com/method/groups.getById",
+                params={"access_token": token, "v": api_version},
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            data = response.json()
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < attempts:
+                time.sleep(2)
+    if data is None:
         raise RuntimeError(
-            f"Не удалось определить сообщество по токену VK: {exc}"
-        ) from exc
+            f"Не удалось определить сообщество по токену VK "
+            f"(попыток: {attempts}): {last_exc}"
+        ) from last_exc
 
     if "error" in data:
         error = data["error"]

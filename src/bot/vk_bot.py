@@ -1,24 +1,42 @@
-"""VK-бот выдачи: показывает актуальные выставки (без картинок).
+"""VK-бот выдачи: персональные карточки выставок по одной штуке.
 
 Основной бот сообщества (VK_GROUP_TOKEN), чтобы не конфликтовать
 с ботом-разметчиком (src/bot/vk_recs_bot.py).
 
-Список строится в src/ranking/serving.py::get_top_events().
+Выдача строится в src/ranking/feed.py::get_feed():
+  * cold-start — популярность у эксперта + дата начала;
+  * content-based — средний text/CLIP-профиль по click/like пользователя.
+Действия пользователя (click/like/skip) пишутся в user_interactions
+с source='vk_bot'.
 """
 
 import asyncio
+import io
 import os
 import random
+import re
 import time
 from collections import defaultdict
 from datetime import date, datetime
 
+import aiohttp
+import requests
 from dotenv import load_dotenv
-from vkbottle import Keyboard, KeyboardButtonColor, Text
-from vkbottle.bot import Bot, Message
+from vkbottle import (
+    Callback,
+    GroupEventType,
+    Keyboard,
+    KeyboardButtonColor,
+)
+from vkbottle.bot import Bot, Message, MessageEvent
 
-from src.ranking.retrieval import effective_end_date
-from src.ranking.serving import gallery_name, get_top_events
+from src.feedback import log_interaction
+from src.ranking.feed import (
+    get_event_announce,
+    get_feed,
+    save_photo_attachment,
+)
+from src.ranking.serving import gallery_name
 
 load_dotenv()
 TOKEN = os.getenv("VK_GROUP_TOKEN")
@@ -30,17 +48,51 @@ if not TOKEN:
 
 bot = Bot(token=TOKEN)
 
-# peer_id -> {"pages": [...], "next_page": int, "lock": asyncio.Lock}
+SOURCE = "vk_bot"
+TITLE_MAX_LEN = 120
+
+# Сколько ждём фото (скачивание + загрузка в VK) в рамках показа карточки.
+# Не успели — отправляем карточку без фото, загрузка продолжается в фоне
+# и при успехе заполняет кэш events.vk_photo_attachment.
+PHOTO_TIMEOUT = 2.5
+
+# peer_id -> {"shown": set[int], "lock": asyncio.Lock}
 user_state: dict[int, dict] = {}
 
 # Дедупликация входящих: peer_id -> {message_id: timestamp}
 _processed_messages: dict[int, dict[int, float]] = defaultdict(dict)
 _PROCESSED_TTL = 600
 
-HEADER = "🎨 Актуальные выставки"
-PAGE_MAX_ITEMS = 20
-PAGE_MAX_CHARS = 3500
-TITLE_MAX_LEN = 120
+# Защита от повторной обработки одного входящего события (VK может
+# переотправить message_event после сетевого сбоя polling, а старые
+# сообщения/кнопки — прийти ещё раз). Ключ — уникальный id события VK
+# или сообщения, а не только действие, поэтому TTL можно держать долгим.
+_recent_actions: dict[tuple, float] = {}
+_ACTION_DEDUP_TTL = 600.0
+
+# URL картинки -> готовый attachment ("photo-123_456")
+_photo_cache: dict[str, str] = {}
+
+# Фоновые загрузки фото, не успевшие уложиться в PHOTO_TIMEOUT.
+_bg_tasks: set[asyncio.Task] = set()
+
+
+def _track_bg_task(task: asyncio.Task) -> None:
+    _bg_tasks.add(task)
+
+    def _done(done: asyncio.Task) -> None:
+        _bg_tasks.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            print(
+                f"vk_bot: ошибка фоновой загрузки фото "
+                f"[{type(exc).__name__}]: {exc}",
+                flush=True,
+            )
+
+    task.add_done_callback(_done)
 
 
 def _rand_id() -> int:
@@ -68,29 +120,236 @@ def _is_duplicate(message: Message) -> bool:
     return False
 
 
-def _payload_of(message: Message) -> dict:
-    if isinstance(message.payload, dict):
-        return message.payload
-    if isinstance(message.payload, str) and message.payload:
+def _action_identity(target, action: str, payload: dict) -> tuple:
+    """Уникальный ключ входящего события: event_id callback-события VK,
+    id сообщения или (для синтетических объектов) действие + payload."""
+    vk_event_id = getattr(target, "event_id", None)
+    if vk_event_id is not None:
+        # У callback-событий VK event_id — hex-строка, не int.
+        return ("event", str(vk_event_id))
+    message_id = getattr(target, "id", None)
+    if message_id is not None:
+        return ("message", str(message_id))
+    return (
+        "action",
+        _peer_id_of(target),
+        _user_id_of(target),
+        str(action),
+        payload.get("event_id"),
+    )
+
+
+def _is_duplicate_action(target, action: str, payload: dict) -> bool:
+    """Не даёт обработать одно и то же событие/нажатие повторно."""
+    now = time.time()
+    key = _action_identity(target, action, payload)
+    for old_key, ts in list(_recent_actions.items()):
+        if now - ts > _ACTION_DEDUP_TTL:
+            _recent_actions.pop(old_key, None)
+    last = _recent_actions.get(key)
+    if last is not None:
+        print(
+            f"vk_bot: пропуск повторного события {key} "
+            f"(через {now - last:.2f} с)",
+            flush=True,
+        )
+        return True
+    _recent_actions[key] = now
+    return False
+
+
+def _payload_of(message) -> dict:
+    payload = getattr(message, "payload", None)
+    if isinstance(payload, dict):
+        return payload
+    if isinstance(payload, str) and payload:
         try:
             import json
 
-            return json.loads(message.payload)
+            return json.loads(payload)
         except Exception:
             return {}
     return {}
+
+
+def _peer_id_of(target) -> int:
+    return int(getattr(target, "peer_id", 0) or 0)
+
+
+def _user_id_of(target) -> int:
+    value = getattr(target, "from_id", None)
+    if value is None:
+        value = getattr(target, "user_id", 0)
+    return int(value or 0)
 
 
 def _get_state(peer_id: int) -> dict:
     state = user_state.get(peer_id)
     if state is None:
         state = {
-            "pages": [],
-            "next_page": 0,
+            "shown": set(),
             "lock": asyncio.Lock(),
         }
         user_state[peer_id] = state
     return state
+
+
+# --- Загрузка афиши в VK ---
+
+
+def _prepare_photo(data: bytes, content_type: str = "") -> tuple[bytes, str]:
+    """Приводит картинку к JPEG (макс. 1280 px), как в боте разметки."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(data)) as img:
+            img = img.convert("RGB")
+            img.thumbnail((1280, 1280))
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=85)
+            return buffer.getvalue(), "photo.jpg"
+    except Exception as e:
+        print(
+            f"Pillow не обработал картинку ({content_type}, "
+            f"{len(data)} байт): {e}"
+        )
+        return data, "photo.jpg"
+
+
+def _optimized_image_url(image_url: str) -> str:
+    """Просит у CDN VK превью до 1280 px вместо многомегабайтного оригинала."""
+    return re.sub(
+        r"([?&]cs=)(\d+)x(\d+)",
+        lambda m: (
+            f"{m.group(1)}1280x0"
+            if int(m.group(2)) > 1280
+            else m.group(0)
+        ),
+        image_url,
+    )
+
+
+async def upload_photo(
+    peer_id: int, image_url: str, event_id: int | None = None
+) -> str | None:
+    """Скачивает картинку, загружает её в сообщения VK и кэширует attachment.
+
+    Кэш: память (_photo_cache по image_url) + events.vk_photo_attachment
+    (если передан event_id). При успехе сохраняет attachment в БД.
+    """
+    if not image_url:
+        return None
+    cached = _photo_cache.get(image_url)
+    if cached:
+        if event_id is not None:
+            await asyncio.to_thread(
+                save_photo_attachment, event_id, cached
+            )
+        return cached
+
+    started = time.perf_counter()
+    download_url = _optimized_image_url(image_url)
+    last_error = None
+    photo_data = None
+    content_type = ""
+    for attempt in range(1, 3):
+        try:
+            headers = {"User-Agent": "Mozilla/5.0"}
+            async with aiohttp.ClientSession(headers=headers) as session:
+                async with session.get(
+                    download_url,
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status}")
+                    content_type = resp.headers.get("Content-Type", "")
+                    photo_data = await resp.read()
+            break
+        except Exception as e:
+            last_error = e
+            if attempt < 2:
+                await asyncio.sleep(0.5)
+
+    if photo_data is None:
+        print(
+            f"Ошибка загрузки картинки [{type(last_error).__name__}]: "
+            f"{last_error} | url={download_url}",
+            flush=True,
+        )
+        return None
+
+    downloaded = time.perf_counter()
+    try:
+        data, filename = await asyncio.to_thread(
+            _prepare_photo, photo_data, content_type
+        )
+        attachment = await _upload_photo_to_vk(peer_id, data, filename)
+        uploaded = time.perf_counter()
+        _photo_cache[image_url] = attachment
+        if event_id is not None:
+            await asyncio.to_thread(
+                save_photo_attachment, event_id, attachment
+            )
+        print(
+            f"vk_bot: фото загружено event={event_id} "
+            f"download={downloaded - started:.2f}s "
+            f"upload={uploaded - downloaded:.2f}s "
+            f"total={uploaded - started:.2f}s",
+            flush=True,
+        )
+        return attachment
+    except Exception as e:
+        print(
+            f"Ошибка выгрузки картинки в VK [{type(e).__name__}]: {e} "
+            f"| url={download_url}",
+            flush=True,
+        )
+        return None
+
+
+def _post_photo_to_server(upload_url: str, data: bytes, filename: str) -> dict:
+    """POST афиши на upload-сервер VK (requests: на Windows он стабильнее
+    aiohttp именно для pu.vk.ru, который отвечает 405 на aiohttp-запрос)."""
+    response = requests.post(
+        upload_url,
+        files={"photo": (filename, data, "image/jpeg")},
+        timeout=20,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+async def _upload_photo_to_vk(
+    peer_id: int, data: bytes, filename: str = "photo.jpg"
+) -> str:
+    server = await bot.api.request(
+        "photos.getMessagesUploadServer",
+        {"peer_id": int(peer_id)},
+    )
+    server_data = server["response"]
+    uploaded = await asyncio.to_thread(
+        _post_photo_to_server,
+        server_data["upload_url"],
+        data,
+        filename,
+    )
+    saved = await bot.api.request(
+        "photos.saveMessagesPhoto",
+        {
+            "photo": uploaded["photo"],
+            "server": uploaded["server"],
+            "hash": uploaded["hash"],
+        },
+    )
+    photo = saved["response"][0]
+    attachment = f"photo{photo['owner_id']}_{photo['id']}"
+    access_key = photo.get("access_key")
+    if access_key:
+        attachment += f"_{access_key}"
+    return attachment
+
+
+# --- Форматирование карточек ---
 
 
 def _as_date(value):
@@ -101,40 +360,21 @@ def _as_date(value):
     return value
 
 
-def _fmt_day(value, today: date) -> str:
-    if value is None:
-        return ""
-    if value.year != today.year:
-        return value.strftime("%d.%m.%Y")
-    return value.strftime("%d.%m")
+def _fmt_card_day(value: date) -> str:
+    return value.strftime("%d.%m.%Y")
 
 
-def format_dates(event, today: date | None = None) -> str:
-    """Короткая строка дат: «до 25.12», «11.12–25.12», «с 22.01 (~до 22.02)»."""
-    today = today or date.today()
+def format_card_dates(event, today: date | None = None) -> str:
+    """Даты карточки: «start — end» / «с start» / «до end»."""
     start = _as_date(event.get("start_date"))
     end = _as_date(event.get("end_date"))
-
-    if start is None:
-        return f"до {_fmt_day(end, today)}" if end else ""
-
-    assumed_end = None
-    if end is None:
-        eff = effective_end_date(event)
-        assumed_end = _as_date(eff)
-
-    if start <= today:
-        if end is not None:
-            return f"до {_fmt_day(end, today)}"
-        if assumed_end is not None:
-            return f"до ~{_fmt_day(assumed_end, today)}"
-        return f"с {_fmt_day(start, today)}"
-
-    if end is not None:
-        return f"{_fmt_day(start, today)}–{_fmt_day(end, today)}"
-    if assumed_end is not None:
-        return f"с {_fmt_day(start, today)} (~до {_fmt_day(assumed_end, today)})"
-    return f"с {_fmt_day(start, today)}"
+    if start and end:
+        return f"{_fmt_card_day(start)} — {_fmt_card_day(end)}"
+    if start:
+        return f"с {_fmt_card_day(start)}"
+    if end:
+        return f"до {_fmt_card_day(end)}"
+    return ""
 
 
 def _clean_title(title, max_len: int = TITLE_MAX_LEN) -> str:
@@ -144,121 +384,311 @@ def _clean_title(title, max_len: int = TITLE_MAX_LEN) -> str:
     return text or "Без названия"
 
 
-def format_event_line(index: int, event, today: date | None = None) -> str:
-    """Строка списка: сначала галерея, затем выставка и даты."""
-    gallery = gallery_name(event)
-    title = _clean_title(event.get("title"))
-    dates = format_dates(event, today)
-    line = f"{index}. {gallery} — {title}"
+def _category_tags(category) -> str:
+    if not category:
+        return ""
+    tags = []
+    for part in str(category).replace(";", ",").replace("/", ",").split(","):
+        tag = "_".join(part.strip().lower().split())
+        if tag:
+            tags.append(f"#{tag}")
+    return " ".join(tags)
+
+
+def format_card(event, today: date | None = None) -> str:
+    """Карточка события в формате для сообщения VK."""
+    lines = [f"🖼️ {_clean_title(event.get('title'))}"]
+
+    place = gallery_name(event)
+    address = str(event.get("address") or "").strip()
+    if address:
+        place = f"{place} — {address}"
+    elif event.get("city"):
+        place = f"{place}, {event['city']}"
+    if place:
+        lines.append(f"📍 {place}")
+
+    dates = format_card_dates(event, today)
     if dates:
-        line += f" ({dates})"
-    return line
+        lines.append(f"📅 {dates}")
+
+    tags = _category_tags(event.get("category"))
+    if tags:
+        lines.append(f"🏷️ {tags}")
+    return "\n".join(lines)
 
 
-def build_pages(events, today: date | None = None) -> list[dict]:
-    """Разбивает список на страницы под лимит сообщения VK (4096 символов)."""
-    today = today or date.today()
-    if not events:
-        return [{"text": "Сейчас актуальных выставок нет.", "start": 0, "end": 0}]
-
-    lines = [
-        format_event_line(i, event, today)
-        for i, event in enumerate(events, start=1)
-    ]
-
-    pages = []
-    current: list[str] = []
-    page_start = 0
-    current_len = len(HEADER)
-    for pos, line in enumerate(lines):
-        if current and (
-            len(current) >= PAGE_MAX_ITEMS
-            or current_len + 1 + len(line) > PAGE_MAX_CHARS
-        ):
-            pages.append(
-                {
-                    "text": HEADER + "\n\n" + "\n".join(current),
-                    "start": page_start,
-                    "end": pos,
-                }
-            )
-            current = []
-            page_start = pos
-            current_len = len(HEADER)
-        current.append(line)
-        current_len += len(line) + 1
-
-    if current:
-        pages.append(
-            {
-                "text": HEADER + "\n\n" + "\n".join(current),
-                "start": page_start,
-                "end": len(lines),
-            }
-        )
-
-    if len(pages) > 1:
-        total = len(pages)
-        for i, page in enumerate(pages, start=1):
-            page["text"] = page["text"].replace(
-                HEADER, f"{HEADER} · часть {i}/{total}", 1
-            )
-    return pages
-
-
-def _keyboard_for(page_index: int, pages: list[dict]) -> str:
-    keyboard = Keyboard(one_time=False, inline=False)
-    if page_index + 1 < len(pages):
-        keyboard.add(
-            Text(
-                "Показать ещё",
-                payload={"action": "more", "page": page_index + 1},
-            ),
-            color=KeyboardButtonColor.PRIMARY,
-        )
+def _card_keyboard(event_id: int) -> str:
+    # В inline-клавиатуре VK допустимы только callback-кнопки.
+    keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
-        Text("🔄 Обновить", payload={"action": "refresh"}),
+        Callback(
+            "Читать анонс",
+            payload={"action": "click", "event_id": event_id},
+        ),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.add(
+        Callback(
+            "❤️ Нравится",
+            payload={"action": "like", "event_id": event_id},
+        ),
+        color=KeyboardButtonColor.POSITIVE,
+    )
+    keyboard.add(
+        Callback(
+            "Пропустить",
+            payload={"action": "skip", "event_id": event_id},
+        ),
+        color=KeyboardButtonColor.NEGATIVE,
+    )
+    keyboard.row()
+    keyboard.add(
+        Callback("Следующая", payload={"action": "next"}),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.add(
+        Callback("🔄 Обновить", payload={"action": "refresh"}),
         color=KeyboardButtonColor.SECONDARY,
     )
     return keyboard.get_json()
 
 
-async def _send_page(message: Message, page_index: int, fresh: bool = False) -> None:
-    """Строит (если fresh) список и отправляет страницу page_index."""
-    peer_id = message.peer_id
-    state = _get_state(peer_id)
-    async with state["lock"]:
-        if fresh or not state["pages"]:
-            events = get_top_events()
-            state["pages"] = build_pages(events)
-            state["next_page"] = 0
+def _refresh_keyboard() -> str:
+    keyboard = Keyboard(one_time=False, inline=True)
+    keyboard.add(
+        Callback("🔄 Обновить", payload={"action": "refresh"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    return keyboard.get_json()
 
-        pages = state["pages"]
-        if not 0 <= page_index < len(pages):
-            await message.answer(
-                "Список устарел — нажмите «🔄 Обновить».",
-                random_id=_rand_id(),
+
+# --- Отправка и действия ---
+
+
+async def _send_to(
+    peer_id: int,
+    text_content: str,
+    keyboard: str | None = None,
+    attachment: str | None = None,
+) -> None:
+    kwargs = {
+        "peer_id": peer_id,
+        "message": text_content,
+        "random_id": _rand_id(),
+    }
+    if keyboard:
+        kwargs["keyboard"] = keyboard
+    if attachment:
+        kwargs["attachment"] = attachment
+    await bot.api.messages.send(**kwargs)
+
+
+async def _ack_event(event, snackbar: str | None = None) -> None:
+    if not hasattr(event, "send_empty_answer"):
+        return
+    try:
+        if snackbar and hasattr(event, "show_snackbar"):
+            await event.show_snackbar(snackbar)
+        else:
+            await event.send_empty_answer()
+    except Exception as e:
+        print(f"vk_bot: не удалось ответить на callback ({e})")
+
+
+def _event_id_from_payload(payload: dict) -> int | None:
+    value = payload.get("event_id")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _log_action(
+    target, event_id: int, action: str, meta: dict | None = None
+) -> bool:
+    user_id = _user_id_of(target)
+    ok = log_interaction(
+        user_id=user_id,
+        event_id=event_id,
+        action=action,
+        source=SOURCE,
+        meta=meta,
+    )
+    if not ok:
+        print(
+            f"vk_bot: не удалось записать {action} "
+            f"user={user_id} event={event_id}"
+        )
+    return ok
+
+
+def _click_meta(info: dict | None) -> dict:
+    """Контекст клика: был ли у карточки контекст (картинка/описание)."""
+    if not info:
+        return {"has_image": False, "has_summary": False, "summary_len": 0}
+    summary = str(info.get("summary") or "").strip()
+    image_url = str(info.get("image_url") or "").strip()
+    return {
+        "has_image": bool(image_url),
+        "has_summary": bool(summary),
+        "summary_len": len(summary),
+    }
+
+
+async def _send_next(target, fresh: bool = False) -> None:
+    """Отправляет ровно одну следующую карточку (с афишей, если есть).
+
+    Вызывается только по явному действию пользователя: «Следующая»
+    (fresh=False, продолжает сессионную очередь) или «Обновить»
+    (fresh=True, сбрасывает очередь и пересчитывает выдачу).
+    """
+    peer_id = _peer_id_of(target)
+    user_id = _user_id_of(target)
+    state = _get_state(peer_id)
+
+    async with state["lock"]:
+        if fresh:
+            state["shown"] = set()
+
+        t_feed = time.perf_counter()
+        result = await asyncio.to_thread(
+            get_feed,
+            user_id,
+            limit=1,
+            exclude_ids=state["shown"],
+        )
+        feed_dt = time.perf_counter() - t_feed
+        events = result["events"]
+        if not events:
+            text_content = (
+                "Сейчас актуальных выставок нет."
+                if fresh
+                else "Это все актуальные выставки. Нажмите «🔄 Обновить», "
+                "чтобы пересчитать подборку."
+            )
+            await _send_to(
+                peer_id, text_content, keyboard=_refresh_keyboard()
             )
             return
 
-        page = pages[page_index]
-        state["next_page"] = page_index + 1
-        keyboard = _keyboard_for(page_index, pages)
+        event = events[0]
+        state["shown"].add(event["id"])
+        text_content = format_card(event)
 
-    await message.answer(
-        page["text"],
-        keyboard=keyboard,
-        random_id=_rand_id(),
+        # 1) Кэш из БД — сразу attachment без скачивания/загрузки.
+        attachment = (event.get("vk_photo_attachment") or "").strip() or None
+        photo_dt = 0.0
+        photo_status = "db_cache" if attachment else "none"
+        if not attachment and event.get("image_url"):
+            image_url = event["image_url"]
+            mem_cached = _photo_cache.get(image_url)
+            if mem_cached:
+                attachment = mem_cached
+                photo_status = "mem_cache"
+            else:
+                t_photo = time.perf_counter()
+                # Shield: при таймауте фон продолжает загрузку и при успехе
+                # заполняет кэш для следующих показов.
+                task = asyncio.create_task(
+                    upload_photo(peer_id, image_url, event["id"])
+                )
+                _track_bg_task(task)
+                try:
+                    attachment = await asyncio.wait_for(
+                        asyncio.shield(task), timeout=PHOTO_TIMEOUT
+                    )
+                    photo_status = "uploaded" if attachment else "failed"
+                except asyncio.TimeoutError:
+                    attachment = None
+                    photo_status = f"timeout>{PHOTO_TIMEOUT}s"
+                    print(
+                        f"vk_bot: фото не успело за {PHOTO_TIMEOUT}s "
+                        f"event={event['id']} — карточка без фото, "
+                        f"загрузка продолжится в фоне",
+                        flush=True,
+                    )
+                photo_dt = time.perf_counter() - t_photo
+
+        print(
+            f"vk_bot: карточка peer={peer_id} event={event['id']} "
+            f"photo={'да' if attachment else 'нет'} ({photo_status})",
+            flush=True,
+        )
+        t_send = time.perf_counter()
+        await _send_to(
+            peer_id,
+            text_content,
+            keyboard=_card_keyboard(event["id"]),
+            attachment=attachment,
+        )
+        send_dt = time.perf_counter() - t_send
+        print(
+            f"vk_bot: тайминги peer={peer_id} event={event['id']} "
+            f"feed={feed_dt:.2f}s photo={photo_dt:.2f}s({photo_status}) "
+            f"send={send_dt:.2f}s",
+            flush=True,
+        )
+
+
+async def _send_announce(target, event_id: int, info: dict | None) -> None:
+    """Короткий ответ со ссылкой: 🔗 <title>\\n<url>."""
+    peer_id = _peer_id_of(target)
+    if info is None:
+        await _send_to(peer_id, "Не нашёл такую выставку 🤔")
+        return
+
+    title = _clean_title(info.get("title"))
+    url = info.get("url")
+    if url:
+        await _send_to(peer_id, f"🔗 {title}\n{url}")
+    else:
+        await _send_to(peer_id, f"🔗 {title}\nСсылка недоступна")
+
+
+async def _handle_like(target, payload: dict) -> None:
+    """Только логирует like; карточка не меняется."""
+    event_id = _event_id_from_payload(payload)
+    if event_id is None:
+        await _send_to(_peer_id_of(target), "Не понял, что понравилось 🤔")
+        return
+    await asyncio.to_thread(_log_action, target, event_id, "like")
+
+
+async def _handle_skip(target, payload: dict) -> None:
+    """Только логирует skip; карточка не меняется."""
+    event_id = _event_id_from_payload(payload)
+    if event_id is None:
+        await _send_to(_peer_id_of(target), "Не понял, что пропустить 🤔")
+        return
+    await asyncio.to_thread(_log_action, target, event_id, "skip")
+
+
+async def _handle_click(target, payload: dict) -> None:
+    """Логирует click с контекстом карточки и присылает короткую ссылку;
+    карточка не меняется."""
+    event_id = _event_id_from_payload(payload)
+    if event_id is None:
+        await _send_to(_peer_id_of(target), "Не понял, какой анонс открыть 🤔")
+        return
+    info = await asyncio.to_thread(get_event_announce, event_id)
+    await asyncio.to_thread(
+        _log_action, target, event_id, "click", _click_meta(info)
     )
+    await _send_announce(target, event_id, info)
+
+
+# --- Обработчики ---
 
 
 @bot.on.message(text="/start")
 async def start_handler(message: Message):
     if _is_duplicate(message):
         return
-    keyboard = Keyboard(one_time=False, inline=False)
+    keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
-        Text("🎨 Актуальные выставки", payload={"action": "show"}),
+        Callback("🎨 Актуальные выставки", payload={"action": "show"}),
         color=KeyboardButtonColor.PRIMARY,
     )
     await message.answer(
@@ -269,85 +699,150 @@ async def start_handler(message: Message):
     )
 
 
-@bot.on.message(payload={"action": "show"})
+# payload_contains, а не payload: в payload кнопки кроме action лежит event_id.
+@bot.on.message(payload_contains={"action": "show"})
 async def show_handler(message: Message):
     if _is_duplicate(message):
         return
-    await _send_page(message, 0, fresh=True)
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "show", payload):
+        return
+    await _send_next(message, fresh=True)
 
 
-@bot.on.message(payload={"action": "refresh"})
+@bot.on.message(payload_contains={"action": "refresh"})
 async def refresh_handler(message: Message):
     if _is_duplicate(message):
         return
-    await _send_page(message, 0, fresh=True)
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "refresh", payload):
+        return
+    await _send_next(message, fresh=True)
 
 
-@bot.on.message(payload={"action": "more"})
+@bot.on.message(payload_contains={"action": "next"})
+async def next_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "next", payload):
+        return
+    await _send_next(message, fresh=False)
+
+
+# Совместимость со старыми кнопками «Показать ещё».
+@bot.on.message(payload_contains={"action": "more"})
 async def more_handler(message: Message):
     if _is_duplicate(message):
         return
     payload = _payload_of(message)
-    page_index = payload.get("page")
-    if not isinstance(page_index, int):
-        await message.answer(
-            "Не понял, какую часть показать. Нажмите «🔄 Обновить».",
-            random_id=_rand_id(),
-        )
+    if _is_duplicate_action(message, "more", payload):
         return
-
-    state = _get_state(message.peer_id)
-    async with state["lock"]:
-        pages = state["pages"]
-        next_page = state["next_page"]
-    if not pages:
-        await message.answer(
-            "Список устарел — нажмите «🔄 Обновить».",
-            random_id=_rand_id(),
-        )
-        return
-    if page_index >= len(pages):
-        await message.answer(
-            "Это все актуальные выставки. Нажмите «🔄 Обновить», "
-            "чтобы проверить новые.",
-            random_id=_rand_id(),
-        )
-        return
-    if page_index != next_page:
-        await message.answer(
-            "Этот список уже устарел — нажмите «🔄 Обновить».",
-            random_id=_rand_id(),
-        )
-        return
-    await _send_page(message, page_index)
+    await _send_next(message, fresh=False)
 
 
-@bot.on.message(text=["Показать ещё", "Показать еще"])
-async def more_text_handler(message: Message):
+@bot.on.message(payload_contains={"action": "like"})
+async def like_handler(message: Message):
     if _is_duplicate(message):
         return
-    state = _get_state(message.peer_id)
-    async with state["lock"]:
-        pages = state["pages"]
-        next_page = state["next_page"]
-    if not pages:
-        await _send_page(message, 0, fresh=True)
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "like", payload):
         return
-    if next_page < len(pages):
-        await _send_page(message, next_page)
-    else:
-        await message.answer(
-            "Это все актуальные выставки. Нажмите «🔄 Обновить», "
-            "чтобы проверить новые.",
-            random_id=_rand_id(),
-        )
+    await _handle_like(message, payload)
+    await _send_to(_peer_id_of(message), "❤️ Сохранено")
 
 
-@bot.on.message(text=["🔄 Обновить", "🎨 Актуальные выставки", "Актуальные выставки"])
+@bot.on.message(payload_contains={"action": "skip"})
+async def skip_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "skip", payload):
+        return
+    await _handle_skip(message, payload)
+    await _send_to(_peer_id_of(message), "👎 Пропущено")
+
+
+@bot.on.message(payload_contains={"action": "click"})
+async def click_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "click", payload):
+        return
+    await _handle_click(message, payload)
+
+
+# Совместимость со старыми карточками, где payload был action=read.
+@bot.on.message(payload_contains={"action": "read"})
+async def read_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "read", payload):
+        return
+    await _handle_click(message, payload)
+
+
+# Inline callback-кнопки VK присылают не message_new, а событие message_event.
+@bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
+async def message_event_handler(event: MessageEvent):
+    payload = _payload_of(event)
+    action = payload.get("action")
+    if action and _is_duplicate_action(event, action, payload):
+        return
+
+    if action == "like":
+        await _ack_event(event, "❤️ Сохранено")
+        await _handle_like(event, payload)
+        return
+
+    if action == "skip":
+        await _ack_event(event, "👎 Пропущено")
+        await _handle_skip(event, payload)
+        return
+
+    if action in ("click", "read"):
+        await _ack_event(event)
+        await _handle_click(event, payload)
+        return
+
+    if action in ("next", "more"):
+        await _ack_event(event)
+        await _send_next(event, fresh=False)
+        return
+
+    if action == "show":
+        await _ack_event(event)
+        await _send_next(event, fresh=True)
+        return
+
+    if action == "refresh":
+        await _ack_event(event)
+        await _send_next(event, fresh=True)
+        return
+
+    await _ack_event(event)
+
+
+@bot.on.message(text=["Следующая", "Показать ещё", "Показать еще"])
+async def next_text_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    if _is_duplicate_action(message, "next", {}):
+        return
+    await _send_next(message, fresh=False)
+
+
+@bot.on.message(
+    text=["🔄 Обновить", "🎨 Актуальные выставки", "Актуальные выставки"]
+)
 async def refresh_text_handler(message: Message):
     if _is_duplicate(message):
         return
-    await _send_page(message, 0, fresh=True)
+    if _is_duplicate_action(message, "refresh", {}):
+        return
+    await _send_next(message, fresh=True)
 
 
 if __name__ == "__main__":
@@ -357,11 +852,25 @@ if __name__ == "__main__":
     configure_stdio()
 
     if "--preview" in sys.argv:
-        pages = build_pages(get_top_events())
-        print(f"Страниц: {len(pages)}")
-        for i, page in enumerate(pages, start=1):
-            print(f"\n===== страница {i}/{len(pages)} ({len(page['text'])} симв.) =====")
-            print(page["text"])
+        preview_user_id = 0
+        pos = sys.argv.index("--preview")
+        if pos + 1 < len(sys.argv):
+            try:
+                preview_user_id = int(sys.argv[pos + 1])
+            except ValueError:
+                pass
+        feed = get_feed(preview_user_id, limit=1)
+        print(
+            f"Пользователь: {preview_user_id}, режим: {feed['mode']}, "
+            f"кандидатов: {feed['total_candidates']}"
+        )
+        for i, event in enumerate(feed["events"], start=1):
+            print(
+                f"\n===== карточка {i} "
+                f"(id={event['id']}, similarity={event.get('similarity')}, "
+                f"афиша={'да' if event.get('image_url') else 'нет'}) ====="
+            )
+            print(format_card(event))
     else:
         group_id = acquire_bot_lock(TOKEN, "vk_bot")
         print(
