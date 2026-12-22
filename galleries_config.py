@@ -175,11 +175,13 @@ VK_GROUPS = [
     {"domain": "vacges2", "display_name": "ГЭС-2"},
 
     # https://borey.ru/events/
-# https://transit.artmolodost.ru/archive.html - сложно, нужно заходить в нутрь
-# brodsky.online-Полторы комнаты
-# benua1890-Бенуа 1890
-# imago_exhibition-IMAGO
-# nota_lib-НОТА
+    # https://transit.artmolodost.ru/archive.html - сложно, нужно заходить в нутрь
+    # https://podprostranstvo.tilda.ws/#vbondarenko
+    # brodsky.online-Полторы комнаты
+    # benua1890-Бенуа 1890
+    # imago_exhibition-IMAGO
+    # nota_lib-НОТА
+    # art_os_spb-ОСЬ
 ]
 
 # Названия VK-сообществ (domain из source_id -> название галереи).
