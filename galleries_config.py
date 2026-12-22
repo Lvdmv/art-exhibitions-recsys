@@ -76,11 +76,42 @@ GALLERIES = [
         "image_selector": ".photo-viewer .large img",
         "max_pages": 1,
     },
+    {
+        "name": "namegallery",
+        "display_name": "NAMEGALLERY",
+        "base_url": "https://namegallery.ru",
+        "exhibitions_path": "/archive",
+        "city": "Санкт-Петербург",
+        "address": "Большая Конюшенная ул., 2",
+        "vk_domain": "namegallery",
+        "card_selector": "a.t404__link",
+        "title_selector": ".t404__title",
+        "description_selector": ".t404__descr",
+        "image_selector": ".t404__img",
+        "follow_detail": True,
+        "detail_date_selector": ".t001__descr",
+        "detail_description_selector": ".t-text",
+        "infer_missing_years": True,
+        "skip_past": True,
+        "stop_on_past": True,
+        "max_pages": 1,
+    },
 ]
 
 # Названия сайтов-источников для показа в выдаче (source -> название)
 SOURCE_NAMES = {g["name"]: g["display_name"] for g in GALLERIES}
 SOURCE_NAMES["didigallery"] = "DiDi Gallery"
+
+# Связь сайта с VK-сообществом той же галереи.
+SOURCE_VK_DOMAINS = {
+    g["name"]: g["vk_domain"]
+    for g in GALLERIES
+    if g.get("vk_domain")
+}
+VK_DOMAIN_TO_SOURCE = {
+    domain.lower(): source
+    for source, domain in SOURCE_VK_DOMAINS.items()
+}
 
 # Единый список VK-сообществ: отсюда же берёт домены парсер,
 # а serving — названия для выдачи.

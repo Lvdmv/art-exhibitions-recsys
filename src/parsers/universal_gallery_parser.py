@@ -1,6 +1,6 @@
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime
 from urllib.parse import urljoin
 
 import requests
@@ -190,6 +190,11 @@ def parse_gallery(gallery_config):
     source_id_attr = gallery_config.get("source_id_attr")
     single_event = bool(gallery_config.get("single_event"))
     verify_ssl = gallery_config.get("verify_ssl", True)
+    follow_detail = bool(gallery_config.get("follow_detail"))
+    detail_date_selector = gallery_config.get("detail_date_selector")
+    detail_description_selector = gallery_config.get("detail_description_selector")
+    skip_past = bool(gallery_config.get("skip_past"))
+    stop_on_past = bool(gallery_config.get("stop_on_past"))
     infer_missing_years = bool(gallery_config.get("infer_missing_years"))
     address = gallery_config.get("address")
     pagination_selector = gallery_config.get(
@@ -202,6 +207,7 @@ def parse_gallery(gallery_config):
     visited = set()
     total_saved = 0
     last_start_date = None
+    today_start = datetime.combine(date.today(), datetime.min.time())
 
     for page_number in range(1, max_pages + 1):
         if not current_url or current_url in visited:
@@ -287,6 +293,9 @@ def parse_gallery(gallery_config):
                         link = urljoin(page_base, link_tag["href"])
                     source_id = link
 
+                if is_url_exists(source_id):
+                    continue
+
                 # Фильтр для Шемякина: оставляем только выставки
                 if name == "shemyakin":
                     if not (
@@ -333,19 +342,69 @@ def parse_gallery(gallery_config):
                         last_start_date = start_date
 
                 description = None
-                raw_parts = [title]
                 if description_selector:
                     description_text = _node_text(
                         card.select_one(description_selector)
                     )
                     if description_text:
                         description = description_text
-                        raw_parts.append(description_text)
+
+                if follow_detail and link:
+                    time.sleep(0.3)
+                    try:
+                        detail_response = requests.get(
+                            link,
+                            headers=HEADERS,
+                            timeout=20,
+                            verify=verify_ssl,
+                        )
+                        detail_response.raise_for_status()
+                        detail_soup = BeautifulSoup(
+                            detail_response.text, "html.parser"
+                        )
+                    except Exception as e:
+                        print(
+                            f"Ошибка детальной страницы {name} ({link}): {e}"
+                        )
+                        continue
+
+                    if detail_date_selector:
+                        detail_date_text = _node_text(
+                            detail_soup.select_one(detail_date_selector)
+                        )
+                        if detail_date_text:
+                            date_text = detail_date_text
+                            start_date, end_date = parse_date_range(
+                                date_text,
+                                infer_missing_years=infer_missing_years,
+                                previous_start=last_start_date,
+                            )
+                            if start_date is not None:
+                                last_start_date = start_date
+
+                    if detail_description_selector:
+                        detail_description = _node_text(
+                            detail_soup.select_one(
+                                detail_description_selector
+                            )
+                        )
+                        if detail_description:
+                            description = detail_description
+
+                    if skip_past:
+                        actual_until = end_date or start_date
+                        if actual_until is None:
+                            continue
+                        if actual_until < today_start:
+                            if stop_on_past:
+                                break
+                            continue
+
+                raw_parts = [title]
+                if description:
+                    raw_parts.append(description)
                 if date_text:
                     raw_parts.append(date_text)
-
-                if is_url_exists(source_id):
-                    continue
 
                 # Сохраняем в базу
                 insert_event(

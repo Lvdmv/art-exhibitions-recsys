@@ -10,7 +10,11 @@ import re
 from datetime import date, datetime, time
 from typing import Optional, Sequence
 
-from galleries_config import SOURCE_NAMES, VK_GROUP_NAMES
+from galleries_config import (
+    SOURCE_NAMES,
+    VK_DOMAIN_TO_SOURCE,
+    VK_GROUP_NAMES,
+)
 from src.ranking.retrieval import effective_end_date, retrieve_candidates
 
 _TITLE_NOISE_RE = re.compile(r"[^0-9a-zа-я]+")
@@ -120,8 +124,9 @@ def _is_llm_garbage(event) -> bool:
 
 
 def _duplicate_priority(event) -> tuple:
-    """Какой из дублей оставить: с известной датой конца и более свежий."""
+    """Какой из дублей оставить: сайт важнее VK, затем дата конца и свежесть."""
     return (
+        (event.get("source") or "") != "vk",
         event.get("end_date") is not None,
         str(event.get("start_date") or ""),
         event.get("id") or 0,
@@ -129,11 +134,15 @@ def _duplicate_priority(event) -> tuple:
 
 
 def _source_group_key(event) -> str:
-    """Ключ сообщества/галереи: дубли ищем в пределах одного источника."""
+    """Ключ галереи: дубли ищем и по одному источнику, и между сайтом и VK."""
     source = event.get("source") or ""
     if source == "vk":
         source_id = event.get("source_id") or ""
-        return "vk:" + source_id.split(":", 1)[0].strip().lower()
+        domain = source_id.split(":", 1)[0].strip().lower()
+        mapped_source = VK_DOMAIN_TO_SOURCE.get(domain)
+        if mapped_source:
+            return f"site:{mapped_source.lower()}"
+        return "vk:" + domain
     return f"site:{source.lower()}"
 
 
