@@ -1,3 +1,5 @@
+import argparse
+
 import pandas as pd
 import pickle
 import numpy as np
@@ -5,8 +7,8 @@ from src.ranking.build_dataset import build_dataset
 from catboost import CatBoostClassifier
 from sklearn.metrics import ndcg_score
 
-def train():
-    df = build_dataset(neg_sample_ratio=5)
+def train(pool_negatives: bool = False):
+    df = build_dataset(neg_sample_ratio=5, pool_negatives=pool_negatives)
     if df is None:
         return
 
@@ -54,4 +56,11 @@ def train():
     print("Модель сохранена в ranker_model.pkl.")
 
 if __name__ == "__main__":
-    train()
+    parser = argparse.ArgumentParser(description="Обучение CatBoost-ранкера")
+    parser.add_argument(
+        "--hard-negatives",
+        action="store_true",
+        help="сэмплировать негативы только из актуального пула, а не из архива",
+    )
+    args = parser.parse_args()
+    train(pool_negatives=args.hard_negatives)
