@@ -43,7 +43,6 @@ ranker_model.pkl
 
 # Локальные заметки (не для публичного репозитория)
 AGENTS.md
-AUDIT_REPORT.md
 
 # Системный мусор
 .DS_Store
