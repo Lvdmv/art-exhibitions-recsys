@@ -1,6 +1,6 @@
 # 🎨 Art Exhibitions RecSys
 
-**End-to-end система сбора и рекомендации выставок современного искусства** (парсеры + NLP + LLM-обогащение + RecSys).
+**End-to-end система сбора и рекомендации выставок современного искусства** (парсеры + vision + NLP + LLM-обогащение + RecSys).
 
 [![Python](https://img.shields.io/badge/Python-3.14-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-15+-336791?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -16,42 +16,55 @@
 
 Этот проект решает задачу **поиска и рекомендации выставок** с нуля:
 
-* Собирает данные из **16+ сообществ ВКонтакте** и **сайтов галерей**.
+* Собирает данные из **сообществ ВКонтакте** и **сайтов галерей**.
 * Очищает тексты от мусора (навигация, реклама).
-* Использует **локальные LLM** (Qwen 2.5 + DeepSeek) для извлечения дат, категорий и написания кратких описаний.
-* Строит **векторные эмбеддинги** и ищет похожие выставки через `pgvector`.
-* Выдаёт персонализированные рекомендации в **VK-боте** с картинками и кнопками для фидбека.
+* Читает афиши **локальной vision-моделью** (`qwen2.5vl:7b`): название, автор, даты для VK-постов актуального пула.
+* Обогащает записи **локальной LLM Qwen 2.5** (даты, категория, город, адрес, краткое описание), используя проверенные данные с афиши как подсказку.
+* Строит **раздельные эмбеддинги**: текстовый MiniLM (384) и визуальный CLIP (512).
+* Ищет похожие выставки через `pgvector` (гибридное текстовое + визуальное сходство) и отдаёт подборку в **VK-боте** с карточками и кнопками разметки.
 
 ---
 
 ## 🏗 Архитектура
 
-```bash
-    A -->[VK API / Сайты галерей] -->|Парсинг| B[(PostgreSQL)]
-    B -->|Фильтрация мусора| C[Filter Events]
-    C -->|LLM Обогащение| D[Qwen 2.5]
-    D -->|Сложные случаи| E[DeepSeek R1]
-    E -->|Генерация векторов| F[pgvector]
-    F -->|Retrieval (Кандидаты)| G[Smart Ranker]
-    G -->|Ranking (Финальный топ)| H[VK Bot / Telegram Bot]
-    H -->|Фидбек| B
+```text
+VK API / сайты галерей
+        │  src/parsers/*
+        ▼
+   PostgreSQL (events)
+        │  src/filter_events (мусор; --dry-run без удаления)
+        ▼
+   src/image_dates (vision qwen2.5vl:7b, только VK и актуальный пул)
+        │  image_title / image_author / image_start_date / image_end_date
+        ▼
+   src/llm_enricher (Qwen 2.5: summary, category, даты, город, адрес)
+        │
+        ├──► src/generate_embeddings       → embedding vector(384)
+        └──► src/generate_image_embeddings → image_embedding vector(512)
+        ▼
+   src/ranking/retrieval (гибридный профиль: текст + визуал, актуальный пул)
+        ▼
+   src/ranking/serving → VK-бот выдачи
+   VK-бот разметки → expert_status (liked / skipped / rejected)
 ```
 
-## 🔄 Как работает система (две стадии)
+## 🔄 Как работает выдача
 
 ```text
-Retrieval (Кандидатогенерация):
-  Когда вы запрашиваете выставки, система ищет в pgvector топ-50 наиболее
-  похожих на ваш профиль выставок (по косинусному сходству эмбеддингов).
-  Это быстрый этап, который отсеивает явно нерелевантные варианты.
+Retrieval (кандидаты):
+  Актуальный пул: start_date >= сегодня ИЛИ
+  COALESCE(end_date, start_date + 1 месяц) >= сегодня;
+  битые даты (длительность > 2 лет) и expert_status='rejected' отсекаются.
+  Сходство с глобальным профилем считается по косинусу в pgvector:
+  текст (embedding, 384) и визуал (image_embedding, 512) смешиваются
+  с весом config.IMAGE_SIMILARITY_WEIGHT (по умолчанию 0.5).
 
-Ranking (Финальное ранжирование):
-  Из этих 50 кандидатов система выбирает топ-1 для показа.
-  Сейчас используется Content-Based подход (близость к вашему профилю
-  лайков/дизлайков). В будущем планируется обучить CatBoost-ранкер на
-  собранном фидбеке (лайки/скипы), чтобы учитывать не только сходство,
-  но и вероятность, что выставка вам понравится.
+Serving:
+  Дедупликация дублей (повторные посты, сайт ↔ связанное VK-сообщество;
+  приоритет у сайта), группировка по галереям и сортировка по датам.
 ```
+
+Ранкер CatBoost (`src/ranking/predictor.py`, `ranker_model.pkl`, `catboost_info/`) — **задел под будущее ранжирование**: он обучается `train_ranker.py`, но в текущей выдаче не используется. Перед подключением надо исправить рассинхрон признаков (обучение на 4, `predictor.py` строит 3).
 
 ---
 
@@ -61,13 +74,15 @@ Ranking (Финальное ранжирование):
 Компонент          Технологии
 ─────────────────  ────────────────────────────────────────────────────────
 Язык               Python 3.14
-База данных        PostgreSQL 15 + pgvector (HNSW индекс)
-ORM                SQLAlchemy 2.0
+База данных        PostgreSQL 15 + pgvector (HNSW-индексы)
+Доступ к БД        SQLAlchemy (сырой SQL через text())
 Парсинг            requests, BeautifulSoup, VK API
-LLM                Ollama (Qwen 2.5 7B, DeepSeek R1 7B) — работают локально
-Эмбеддинги         sentence-transformers (paraphrase-multilingual-MiniLM-L12-v2)
-Бот                vkbottle (ВКонтакте)
-Оркестрация        Python subprocess (кастомный пайплайн)
+Vision             Ollama: qwen2.5vl:7b
+LLM-обогащение     Ollama: Qwen 2.5 7B Instruct (локально)
+Текстовые эмбед.   sentence-transformers paraphrase-multilingual-MiniLM-L12-v2 (384)
+Визуальные эмбед.  transformers CLIP openai/clip-vit-base-patch32 (512)
+Боты               vkbottle (ВКонтакте)
+Оркестрация        pipeline.py (subprocess) и Airflow DAG
 Контейнеризация    Docker, Docker Compose
 ```
 
@@ -75,113 +90,139 @@ LLM                Ollama (Qwen 2.5 7B, DeepSeek R1 7B) — работают л�
 
 ## 🚀 Быстрый старт
 
-### 1. Клонирование и настройка
+### 1. Клонирование и зависимости
 
 ```bash
 git clone https://github.com/Lvdmv/art-exhibitions-recsys.git
 cd art-exhibitions-recsys
-python -m venv venv
-source venv/bin/activate  # Windows: venv\Scripts\activate
+python -m venv .venv
+.venv\Scripts\activate        # Windows; Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
+> `requirements.txt` — выгрузка `pip freeze` и в ней не хватает части прямых
+> зависимостей. Дополнительно установите: `ollama`, `vkbottle`, `catboost`,
+> `pandas`, `aiohttp`, `pillow`.
+
 ### 2. Настройка окружения
 
-Создайте файл `.env` в корне проекта:
+Скопируйте `.env.example` в `.env` и заполните значения:
 
 ```env
-# База данных
 POSTGRES_USER=user
 POSTGRES_PASSWORD=password
 POSTGRES_DB=exhibitions
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
 
-# ВКонтакте
-VK_ACCESS_TOKEN=ваш_токен_для_парсинга
-VK_GROUP_TOKEN=ваш_токен_для_бота_выдачи
-VK_RECS_GROUP_TOKEN=ваш_токен_для_бота_разметки
+VK_ACCESS_TOKEN=токен_для_парсинга
+VK_GROUP_TOKEN=токен_сообщества_бота_выдачи
+VK_RECS_GROUP_TOKEN=токен_сообщества_бота_разметки
+
+AIRFLOW_UID=50000
 ```
 
-### 3. Запуск базы данных
+Логин/пароль/БД в `docker-compose.yml` заданы жёстко (`user/password/exhibitions`) — значения в `.env` должны с ними совпадать.
+
+### 3. База данных и модели
 
 ```bash
-docker-compose up -d
-```
-
-### 4. Инициализация БД и запуск пайплайна
-
-```bash
-# Создать таблицы
+docker compose up -d
 python -c "from src.database.db import init_db; init_db()"
 
-# Запустить полный пайплайн (парсинг -> фильтрация -> афиши -> LLM -> эмбеддинги)
+ollama pull "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
+ollama pull qwen2.5vl:7b
+```
+
+### 4. Полный пайплайн
+
+```bash
 python pipeline.py
 ```
 
 ### 5. Запуск ботов
 
 ```bash
-# Бот выдачи: список актуальных выставок
+# Бот выдачи: актуальные выставки с карточками
 python -m src.bot.vk_bot
 
-# Бот-разметчик (лайки/скипы для обучения ранкера)
+# Бот разметки (лайки/скипы для профиля и будущего ранкера)
 python -m src.bot.vk_recs_bot
 ```
 
-Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса
-не могут одновременно использовать один токен в long-poll.
+Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса не могут одновременно использовать один токен в long-poll. Повторный запуск бота с тем же токеном блокируется loopback-портом.
 
-### 6. Обработка афиш: визуальные эмбеддинги и даты с картинок
+---
 
-Текстовый `embedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384) и
-визуальный `image_embedding` (CLIP `openai/clip-vit-base-patch32`, 512).
+## ⚙️ Пайплайн
+
+`pipeline.py` и Airflow DAG `air_exhibitions_pipeline` выполняют одну последовательность шагов через `python -m` (всегда из корня репозитория):
+
+1. `src.parsers.universal_gallery_parser` — сайты галерей (включая detail-страницы и фильтр прошедших дат, если задано в `galleries_config.py`).
+2. `src.parsers.vk` — посты VK-сообществ.
+3. `src.filter_events` — удаление мусорных записей. **Удаляет строки**: перед каждым DELETE логирует количество затрагиваемых строк; `python -m src.filter_events --dry-run` только показывает счётчики без изменений.
+4. `src.image_dates --pool-only` — vision-модель читает афиши VK-постов актуального пула.
+5. `src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"` — обогащение Qwen 2.5.
+6. `src.generate_embeddings` — текстовые эмбеддинги (384).
+7. `src.generate_image_embeddings` — CLIP-эмбеддинги афиш (512).
+
+### Обработка афиш: vision-этап
+
 ```bash
-# CLIP-эмбеддинги картинок (инкрементально, по image_url)
-python -m src.generate_image_embeddings
-python -m src.generate_image_embeddings --limit 75
-
-# Метаданные и даты с афиш через vision-модель Ollama (qwen2.5vl:7b)
-ollama pull qwen2.5vl:7b
-python -m src.image_dates --pool-only --dry-run   # сначала посмотреть, не меняя БД
-python -m src.image_dates --pool-only             # применить адекватные даты
-python -m src.image_dates --ids 1,2,3             # конкретные id вне актуального пула
+python -m src.image_dates --pool-only --dry-run   # посмотреть без записи
+python -m src.image_dates --pool-only             # применить
+python -m src.image_dates --ids 1,2,3             # конкретные id вне пула
+python -m src.image_dates --retry-errors          # повторить ошибочные
 ```
 
-Эти шаги также входят в `pipeline.py` и ежедневный DAG Airflow: vision-этап
-идёт до `llm_enricher`, а проверенные данные с афиши передаются текстовой Qwen
-как подсказка (в логах видны оба варианта — image и text).
+* Обрабатываются только VK-посты актуального пула с `image_url`.
+* Модель сначала распознаёт весь текст (`recognized_text`), затем возвращает `title`/`author`/`dates_text` как дословные подстроки этого текста; неподтверждённые поля отбрасываются, `author` дополнительно фильтруется от организаций и площадок.
+* Даты применяются к `start_date`/`end_date`, только если день и месяц подтверждены в `recognized_text`, модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`), диапазон корректен и годы разумны относительно `published_at`.
+* Подтверждённые данные сохраняются в `image_title`, `image_author`, `image_start_date`, `image_end_date`, `image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error` (повтор флагом `--retry-errors`).
 
-Vision-модель (`VISION_MODEL_NAME` в `config.py`) отдельная от текстовой Qwen:
-`Qwen2.5-7B-Instruct` изображения не принимает. Обрабатываются только VK-посты
-актуального пула. Модель сначала распознаёт `recognized_text`, затем возвращает
-`title`/`author`/`dates_text` как дословные подстроки этого текста; неподтверждённые
-поля отбрасываются, а `author` дополнительно фильтруется от организаций и площадок.
-Даты применяются к `start_date`/`end_date`, только если они подтверждены в
-`recognized_text`, модель уверена (`IMAGE_DATES_MIN_CONFIDENCE`), диапазон корректен,
-а годы разумны относительно даты публикации. Проверенные поля сохраняются в
-`image_title`, `image_author`, `image_start_date`, `image_end_date`,
-`image_dates_text`, `image_dates_confidence`; ошибки — в `image_dates_error`,
-чтобы не обрабатывать запись повторно (повтор — флагом `--retry-errors`).
-Записи, помеченные `expert_status='rejected'`, пропускаются `llm_enricher` и не
-попадают в выдачу.
+### LLM-обогащение
+
+* Модель: аргумент `sys.argv[1]` или `config.LLM_MODEL_NAME`.
+* Текст длиннее 2000 символов обрезается по границе предложения (или пробела) с `WARNING` в лог.
+* Проверенные данные афиши передаются в промпт как факт-подсказка.
+* Ответ модели валидируется: пустые/битые значения не затирают уже сохранённые `title`, `summary`, `category`, даты.
+* Записи с `expert_status='rejected'` пропускаются и не удаляются.
+* Пустой JSON `{}` означает «это не событие».
+
+### Эмбеддинги
+
+```bash
+python -m src.generate_embeddings
+python -m src.generate_image_embeddings
+python -m src.generate_image_embeddings --limit 75
+python -m src.generate_image_embeddings --retry-errors
+```
+
+Текстовый `embedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384) и визуальный `image_embedding` (`openai/clip-vit-base-patch32`, 512) хранятся и используются раздельно. Ошибки скачивания/обработки картинок пишутся в `image_embedding_error` и не останавливают этап.
 
 ---
 
-## 📊 Что уже сделано (Roadmap)
+## 🗓 Airflow
 
-- [x] Инкрементальный парсинг VK (по дате) и галерей (по URL).
-- [x] Очистка текстов от навигации и мусора.
-- [x] Двухуровневое LLM-обогащение (Qwen + DeepSeek).
-- [x] Извлечение дат, категорий, городов и генерация summary.
-- [x] Векторный поиск через pgvector (HNSW).
-- [x] Content-Based рекомендации (учёт лайков и дизлайков).
-- [x] VK-бот с картинками и кнопками разметки (текущий интерфейс).
-- [ ] Обучение CatBoost-ранкера на собранном фидбеке (второй этап ранжирования).
+Отдельный стек в `airflow/` (`docker compose` внутри папки; веб-сервер :8080). DAG `art_exhibitions_pipeline` запускается ежедневно в 03:00 и повторяет шаги `pipeline.py`, включая `image_dates` и `generate_image_embeddings`. Контейнеры используют внешнюю сеть `art-exhibitions-recsys_default` корневого compose-проекта и монтируют репозиторий в `/opt/airflow/project`.
+
+---
+
+## 📊 Roadmap
+
+- [x] Инкрементальный парсинг VK и сайтов галерей, включая detail-страницы.
+- [x] Очистка от навигации и мусора (`filter_events` с `--dry-run`).
+- [x] Vision-чтение афиш и передача проверенных данных в LLM.
+- [x] LLM-обогащение Qwen 2.5 с валидацией и защитой существующих полей.
+- [x] Текстовые и визуальные эмбеддинги, HNSW-индексы pgvector.
+- [x] Гибридный retrieval (текст + CLIP), дедупликация дублей, фильтр `rejected`.
+- [x] VK-бот выдачи и VK-бот разметки.
+- [x] Автоматический ежедневный запуск через Airflow.
+- [ ] Подключение обученного CatBoost-ранкера (задел: `predictor.py`, `ranker_model.pkl`).
 - [ ] Telegram-бот как альтернативный интерфейс (в планах).
-- [ ] Автоматизация запуска через Airflow (ежедневное обновление).
+
 ---
+
 ## 📄 Лицензия
 
-Этот проект распространяется под лицензией MIT.
-
+Проект распространяется под лицензией MIT.
