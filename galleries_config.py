@@ -165,9 +165,21 @@ VK_GROUPS = [
     {"domain": "jessicagallery", "display_name": "Галерея Джессика"},
     {"domain": "arteficegallery22", "display_name": "Галерея Артэфиче"},
     {"domain": "sevcableport", "display_name": "Севкабель Порт"},
-    # Кандидаты: museumxx_xxi-Музей искусства Санкт-Петербурга XX-XXI веков,
-    # belaiaraduga-Белая Радуга
+    {"domain": "belaiaraduga", "display_name": "Белая Радуга"},
+    {"domain": "metamodernists_art", "display_name": "𝗠𝗘𝗧𝗔МОДЕРНИСТЫ"},
+    {"domain": "levashovsky", "display_name": "Левашовский Хлебозавод"},
+    {"domain": "newhollandsp", "display_name": "Новая Голландия"},
+    {"domain": "centrezotov", "display_name": "Центр «Зотов»"},
+    {"domain": "manegepetersburg", "display_name": "Манеж"},
+    {"domain": "akhmatova.museum", "display_name": "Музей Анны Ахматовой"},
+    {"domain": "vacges2", "display_name": "ГЭС-2"},
 
+    # https://borey.ru/events/
+# https://transit.artmolodost.ru/archive.html - сложно, нужно заходить в нутрь
+# brodsky.online-Полторы комнаты
+# benua1890-Бенуа 1890
+# imago_exhibition-IMAGO
+# nota_lib-НОТА
 ]
 
 # Названия VK-сообществ (domain из source_id -> название галереи).
