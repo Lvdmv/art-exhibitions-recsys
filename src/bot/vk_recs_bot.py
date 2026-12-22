@@ -7,18 +7,31 @@
 import os
 import io
 import random
+import re
 import asyncio
 import time
 from collections import defaultdict
 
 import aiohttp
 from dotenv import load_dotenv
-from vkbottle.bot import Bot, Message
-from vkbottle import Keyboard, KeyboardButtonColor, Text, PhotoMessageUploader
+from vkbottle.bot import Bot, Message, MessageEvent
+from vkbottle import (
+    Callback,
+    GroupEventType,
+    Keyboard,
+    KeyboardButtonColor,
+    PhotoMessageUploader,
+)
 from sqlalchemy import text
 
 from src.database.db import engine
-from src.smart_ranker import get_labeling_queue, count_progress, LABELING_TARGET
+from src.feedback import log_interaction
+from src.smart_ranker import (
+    get_labeling_queue,
+    count_progress,
+    save_recs_photo_attachment,
+    LABELING_TARGET,
+)
 
 load_dotenv()
 TOKEN = os.getenv("VK_RECS_GROUP_TOKEN")
@@ -35,9 +48,19 @@ user_state: dict[int, dict] = {}
 # Сколько карточек загружаем за раз (раньше было 5 -> бот зацикливался)
 QUEUE_BATCH = 50
 
+# Сколько ждём фото (скачивание + загрузка в VK) в рамках показа карточки.
+PHOTO_TIMEOUT = 1.5
+
+# Защита от двойного нажатия «➡️ Следующая» (секунд).
+NEXT_DEBOUNCE = 2.0
+
 # Дедупликация входящих: peer_id -> {message_id: timestamp}
 _processed_messages: dict[int, dict[int, float]] = defaultdict(dict)
 _PROCESSED_TTL = 600  # секунд
+
+# Дедупликация callback-событий VK по event_id (повторная доставка).
+_recent_events: dict[str, float] = {}
+_EVENT_DEDUP_TTL = 600.0
 
 
 def _rand_id() -> int:
@@ -46,6 +69,63 @@ def _rand_id() -> int:
 
 # URL картинки -> готовый attachment ("photo-123_456"), чтобы не грузить дважды
 _photo_cache: dict[str, str] = {}
+
+# Фоновые загрузки фото, не успевшие уложиться в PHOTO_TIMEOUT.
+_bg_tasks: set[asyncio.Task] = set()
+
+# (peer_id, event_id) -> задача скачивания/загрузки фото (в т.ч. предзагрузки)
+_inflight_photo_tasks: dict[tuple[int, int], asyncio.Task] = {}
+
+
+def _track_bg_task(task: asyncio.Task) -> None:
+    _bg_tasks.add(task)
+
+    def _done(done: asyncio.Task) -> None:
+        _bg_tasks.discard(done)
+        if done.cancelled():
+            return
+        exc = done.exception()
+        if exc is not None:
+            print(
+                f"vk_recs_bot: ошибка фоновой загрузки фото "
+                f"[{type(exc).__name__}]: {exc}",
+                flush=True,
+            )
+
+    task.add_done_callback(_done)
+
+
+def _start_photo_upload(
+    peer_id: int, event_id: int, image_url: str
+) -> asyncio.Task:
+    """Возвращает существующую или запускает фоновую загрузку фото события."""
+    key = (int(peer_id), int(event_id))
+    task = _inflight_photo_tasks.get(key)
+    if task is not None and not task.done():
+        return task
+    task = asyncio.create_task(upload_photo(peer_id, image_url, event_id))
+    _inflight_photo_tasks[key] = task
+    _track_bg_task(task)
+
+    def _drop(done: asyncio.Task, key: tuple[int, int] = key) -> None:
+        if _inflight_photo_tasks.get(key) is done:
+            _inflight_photo_tasks.pop(key, None)
+
+    task.add_done_callback(_drop)
+    return task
+
+
+def _optimized_image_url(image_url: str) -> str:
+    """Просит у CDN VK превью до 1280 px вместо многомегабайтного оригинала."""
+    return re.sub(
+        r"([?&]cs=)(\d+)x(\d+)",
+        lambda m: (
+            f"{m.group(1)}1280x0"
+            if int(m.group(2)) > 1280
+            else m.group(0)
+        ),
+        image_url,
+    )
 
 
 def _prepare_photo(data: bytes, content_type: str = "") -> tuple[bytes, str]:
@@ -89,6 +169,37 @@ def _is_duplicate(message: Message) -> bool:
     return False
 
 
+def _is_duplicate_event(event) -> bool:
+    event_id = getattr(event, "event_id", None)
+    if not event_id:
+        return False
+    now = time.time()
+    for key, ts in list(_recent_events.items()):
+        if now - ts > _EVENT_DEDUP_TTL:
+            _recent_events.pop(key, None)
+    key = str(event_id)
+    if key in _recent_events:
+        print(
+            f"vk_recs_bot: пропуск повторного callback-события {key}",
+            flush=True,
+        )
+        return True
+    _recent_events[key] = now
+    return False
+
+
+async def _ack_event(event, snackbar: str | None = None) -> None:
+    if not hasattr(event, "send_empty_answer"):
+        return
+    try:
+        if snackbar and hasattr(event, "show_snackbar"):
+            await event.show_snackbar(snackbar)
+        else:
+            await event.send_empty_answer()
+    except Exception as e:
+        print(f"vk_recs_bot: не удалось ответить на callback ({e})")
+
+
 def _get_state(peer_id: int) -> dict:
     state = user_state.get(peer_id)
     if state is None:
@@ -98,40 +209,78 @@ def _get_state(peer_id: int) -> dict:
             "lock": asyncio.Lock(),
             # id всех карточек, показанных в этой сессии: без повторов
             "seen": set(),
+            # monotonic-время последнего листания «Следующая»
+            "last_next_at": 0.0,
+            # id следующей карточки, чьё фото готовится фоном
+            "next_event_id": None,
         }
         user_state[peer_id] = state
     return state
 
 
-async def upload_photo(peer_id: int, image_url: str) -> str | None:
-    """Скачивает картинку, приводит к JPEG и загружает в сообщения VK.
+async def upload_photo(
+    peer_id: int, image_url: str, event_id: int | None = None
+) -> str | None:
+    """Скачивает картинку, приводит к JPEG, загружает в VK и кэширует.
 
-    Кэш по URL: одна и та же картинка не грузится повторно для каждой карточки.
+    Кэш: память (_photo_cache по URL) + events.vk_recs_photo_attachment.
     """
     if not image_url:
         return None
     cached = _photo_cache.get(image_url)
     if cached:
+        if event_id is not None:
+            await asyncio.to_thread(
+                save_recs_photo_attachment, event_id, cached
+            )
         return cached
 
+    started = time.perf_counter()
+    download_url = _optimized_image_url(image_url)
     try:
         headers = {"User-Agent": "Mozilla/5.0"}
         async with aiohttp.ClientSession(headers=headers) as session:
-            async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            async with session.get(
+                download_url,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
                 if resp.status != 200:
-                    print(f"Картинка недоступна: HTTP {resp.status} {image_url}")
+                    print(
+                        f"Картинка недоступна: HTTP {resp.status} "
+                        f"{download_url}"
+                    )
                     return None
                 content_type = resp.headers.get("Content-Type", "")
                 photo_data = await resp.read()
 
-        data, filename = _prepare_photo(photo_data, content_type)
+        downloaded = time.perf_counter()
+        data, filename = await asyncio.to_thread(
+            _prepare_photo, photo_data, content_type
+        )
         photo_io = io.BytesIO(data)
         photo_io.name = filename
-        attachment = await photo_uploader.upload(file_source=photo_io, peer_id=peer_id)
+        attachment = await photo_uploader.upload(
+            file_source=photo_io, peer_id=peer_id
+        )
+        uploaded = time.perf_counter()
         _photo_cache[image_url] = attachment
+        if event_id is not None:
+            await asyncio.to_thread(
+                save_recs_photo_attachment, event_id, attachment
+            )
+        print(
+            f"vk_recs_bot: фото загружено event={event_id} "
+            f"download={downloaded - started:.2f}s "
+            f"upload={uploaded - downloaded:.2f}s "
+            f"total={uploaded - started:.2f}s",
+            flush=True,
+        )
         return attachment
     except Exception as e:
-        print(f"Ошибка загрузки картинки [{type(e).__name__}]: {e} | url={image_url}")
+        print(
+            f"Ошибка загрузки картинки [{type(e).__name__}]: {e} "
+            f"| url={download_url}"
+        )
         return None
 
 
@@ -139,7 +288,9 @@ async def _load_more(peer_id: int) -> bool:
     """Догружает очередь. Возвращает True, если что-то добавилось."""
     state = _get_state(peer_id)
     exclude = set(state["seen"]) | {e["id"] for e in state["queue"]}
-    recs = get_labeling_queue(limit=QUEUE_BATCH, exclude_ids=exclude)
+    recs = await asyncio.to_thread(
+        get_labeling_queue, limit=QUEUE_BATCH, exclude_ids=exclude
+    )
     if not recs:
         return False
     state["queue"].extend(recs)
@@ -176,6 +327,69 @@ def format_event(event, progress) -> str:
     return "\n".join(parts)
 
 
+async def _prefetch_next(peer_id: int, expected_index: int) -> None:
+    """Фоном готовит фото следующей карточки к показу.
+
+    Скачивает/заливает в VK и сохраняет vk_recs_photo_attachment в БД,
+    чтобы по «➡️ Следующая» отправить карточку без ожидания фото.
+    """
+    state = _get_state(peer_id)
+    next_event = None
+    async with state["lock"]:
+        if state["index"] != expected_index:
+            return
+        idx = state["index"]
+        if idx + 1 >= len(state["queue"]):
+            # Конец текущего батча — заранее догружаем следующий.
+            if not await _load_more(peer_id):
+                state["next_event_id"] = None
+                return
+        if idx + 1 < len(state["queue"]):
+            next_event = state["queue"][idx + 1]
+        if next_event is None:
+            state["next_event_id"] = None
+            return
+        event_id = next_event["id"]
+        state["next_event_id"] = event_id
+        image_url = (next_event.get("image_url") or "").strip()
+        cached = (
+            next_event.get("vk_recs_photo_attachment") or ""
+        ).strip()
+
+    if not image_url:
+        return
+    if cached:
+        return
+
+    mem_cached = _photo_cache.get(image_url)
+    if mem_cached:
+        await asyncio.to_thread(
+            save_recs_photo_attachment, event_id, mem_cached
+        )
+        next_event["vk_recs_photo_attachment"] = mem_cached
+        return
+
+    started = time.perf_counter()
+    task = _start_photo_upload(peer_id, event_id, image_url)
+    try:
+        attachment = await task
+    except Exception as e:
+        print(
+            f"vk_recs_bot: ошибка предзагрузки event={event_id} "
+            f"[{type(e).__name__}]: {e}",
+            flush=True,
+        )
+        return
+    if attachment:
+        next_event["vk_recs_photo_attachment"] = attachment
+        print(
+            f"vk_recs_bot: предзагрузка event={event_id} готова за "
+            f"{time.perf_counter() - started:.2f}s "
+            f"(следующая карточка с фото)",
+            flush=True,
+        )
+
+
 async def send_current_event(peer_id: int) -> None:
     """Отправляет текущую выставку. Идемпотентно в рамках state['lock']."""
     state = _get_state(peer_id)
@@ -195,25 +409,69 @@ async def send_current_event(peer_id: int) -> None:
 
         event = state["queue"][state["index"]]
         event_id = event["id"]
-        text_content = format_event(event, count_progress())
+        next_idx = state["index"] + 1
+        state["next_event_id"] = (
+            state["queue"][next_idx]["id"]
+            if next_idx < len(state["queue"])
+            else None
+        )
+        t_feed = time.perf_counter()
+        progress = await asyncio.to_thread(count_progress)
+        feed_dt = time.perf_counter() - t_feed
+        text_content = format_event(event, progress)
 
-        keyboard = Keyboard(one_time=False, inline=False)
+        keyboard = Keyboard(one_time=False, inline=True)
         keyboard.add(
-            Text("👍 Лайк", payload={"action": "like", "event_id": event_id}),
+            Callback(
+                "👍 Лайк",
+                payload={"action": "like", "event_id": event_id},
+            ),
             color=KeyboardButtonColor.POSITIVE,
         )
         keyboard.add(
-            Text("👎 Скип", payload={"action": "skip", "event_id": event_id}),
+            Callback(
+                "👎 Скип",
+                payload={"action": "skip", "event_id": event_id},
+            ),
             color=KeyboardButtonColor.NEGATIVE,
         )
         keyboard.add(
-            Text("➡️ Следующая", payload={"action": "next"}),
+            Callback("➡️ Следующая", payload={"action": "next"}),
             color=KeyboardButtonColor.PRIMARY,
         )
 
-        attachment = None
-        if event.get("image_url"):
-            attachment = await upload_photo(peer_id, event["image_url"])
+        # 1) Кэш из БД — сразу attachment без скачивания/загрузки.
+        attachment = (
+            event.get("vk_recs_photo_attachment") or ""
+        ).strip() or None
+        photo_dt = 0.0
+        photo_status = "db_cache" if attachment else "none"
+        if not attachment and event.get("image_url"):
+            image_url = event["image_url"]
+            mem_cached = _photo_cache.get(image_url)
+            if mem_cached:
+                attachment = mem_cached
+                photo_status = "mem_cache"
+            else:
+                t_photo = time.perf_counter()
+                task = _start_photo_upload(
+                    peer_id, event_id, image_url
+                )
+                try:
+                    attachment = await asyncio.wait_for(
+                        asyncio.shield(task), timeout=PHOTO_TIMEOUT
+                    )
+                    photo_status = "uploaded" if attachment else "failed"
+                except asyncio.TimeoutError:
+                    attachment = None
+                    photo_status = f"timeout>{PHOTO_TIMEOUT}s"
+                    print(
+                        f"vk_recs_bot: фото не успело за {PHOTO_TIMEOUT}s "
+                        f"event={event_id} — карточка без фото, "
+                        f"загрузка продолжится в фоне",
+                        flush=True,
+                    )
+                photo_dt = time.perf_counter() - t_photo
 
         kwargs = dict(
             peer_id=peer_id,
@@ -223,16 +481,34 @@ async def send_current_event(peer_id: int) -> None:
         )
         if attachment:
             kwargs["attachment"] = attachment
+        print(
+            f"vk_recs_bot: карточка peer={peer_id} event={event_id} "
+            f"photo={'да' if attachment else 'нет'} ({photo_status})",
+            flush=True,
+        )
+        t_send = time.perf_counter()
         await bot.api.messages.send(**kwargs)
+        send_dt = time.perf_counter() - t_send
+        print(
+            f"vk_recs_bot: тайминги peer={peer_id} event={event_id} "
+            f"progress={feed_dt:.2f}s photo={photo_dt:.2f}s({photo_status}) "
+            f"send={send_dt:.2f}s next_event_id={state.get('next_event_id')}",
+            flush=True,
+        )
+        # Фоном готовим фото следующей карточки, пока пользователь смотрит текущую.
+        prefetch_task = asyncio.create_task(
+            _prefetch_next(peer_id, state["index"])
+        )
+        _track_bg_task(prefetch_task)
 
 
 async def _test_photo(peer_id: int) -> None:
     """Диагностика: скачать и загрузить картинку первой карточки в указанный peer_id."""
-    for event in get_labeling_queue(limit=5):
+    for event in await asyncio.to_thread(get_labeling_queue, limit=5):
         if not event.get("image_url"):
             continue
         print(f"Карточка id={event['id']}: {event['image_url']}")
-        attachment = await upload_photo(peer_id, event["image_url"])
+        attachment = await upload_photo(peer_id, event["image_url"], event["id"])
         print("attachment:", attachment or "НЕ ПОЛУЧИЛОСЬ (см. сообщение выше)")
         return
     print("В очереди нет карточек с картинкой")
@@ -252,8 +528,18 @@ def _payload_of(message: Message) -> dict:
     return {}
 
 
-async def _mark_event(event_id: int, status: str, user_id: int | None = None) -> bool:
-    """Ставит/меняет метку эксперта. True — если запись существует."""
+def _event_id_from_payload(payload: dict) -> int | None:
+    value = payload.get("event_id")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _mark_event_sync(
+    event_id: int, status: str, user_id: int | None = None
+) -> bool:
     with engine.begin() as conn:
         res = conn.execute(
             text(
@@ -263,14 +549,47 @@ async def _mark_event(event_id: int, status: str, user_id: int | None = None) ->
             ),
             {"s": status, "id": event_id, "by": user_id},
         )
-        return res.rowcount > 0
+        changed = res.rowcount > 0
+
+    if changed and user_id is not None:
+        action = "like" if status == "liked" else "skip"
+        log_interaction(
+            user_id=user_id,
+            event_id=event_id,
+            action=action,
+            source="vk_recs_bot",
+        )
+    return changed
 
 
-async def _advance_and_send(peer_id: int) -> None:
+async def _mark_event(event_id: int, status: str, user_id: int | None = None) -> bool:
+    """Ставит/меняет метку эксперта и дублирует like/skip в user_interactions."""
+    return await asyncio.to_thread(
+        _mark_event_sync, event_id, status, user_id
+    )
+
+
+async def _advance_and_send(peer_id: int) -> bool:
+    """Переход к следующей карточке (только по «➡️ Следующая»).
+
+    Повторное нажатие в течение NEXT_DEBOUNCE секунд игнорируется,
+    чтобы карточка не пролистывалась дважды.
+    """
     state = _get_state(peer_id)
+    now = time.monotonic()
     async with state["lock"]:
+        last = float(state.get("last_next_at") or 0.0)
+        if now - last < NEXT_DEBOUNCE:
+            print(
+                f"vk_recs_bot: пропуск повторной «Следующая» "
+                f"peer={peer_id} (через {now - last:.2f} с)",
+                flush=True,
+            )
+            return False
+        state["last_next_at"] = now
         state["index"] += 1
     await send_current_event(peer_id)
+    return True
 
 
 # --- Обработчики ---
@@ -281,7 +600,7 @@ async def start_handler(message: Message):
         return
     keyboard = Keyboard(one_time=False, inline=False)
     keyboard.add(Text("🚀 Начать"), color=KeyboardButtonColor.PRIMARY)
-    progress = count_progress()
+    progress = await asyncio.to_thread(count_progress)
     await message.answer(
         "Привет! Это инструмент разметки выставок: ставь 👍 или 👎, "
         "а «➡️ Следующая» — если не хочешь оценивать.\n\n"
@@ -303,6 +622,7 @@ async def start_button_handler(message: Message):
         if not state["queue"] or state["index"] >= len(state["queue"]):
             state["queue"] = []
             state["index"] = 0
+        state["last_next_at"] = 0.0
     await send_current_event(message.peer_id)
 
 
@@ -335,8 +655,7 @@ async def like_button_handler(message: Message):
         await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("👍 Лайк сохранён", random_id=_rand_id())
-    await _advance_and_send(message.peer_id)
+    await message.answer("👍 Сохранено", random_id=_rand_id())
 
 
 @bot.on.message(payload={"action": "skip"})
@@ -366,8 +685,7 @@ async def skip_button_handler(message: Message):
         await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("👎 Пропуск сохранён", random_id=_rand_id())
-    await _advance_and_send(message.peer_id)
+    await message.answer("👎 Пропущено", random_id=_rand_id())
 
 
 @bot.on.message(payload={"action": "next"})
@@ -375,6 +693,48 @@ async def next_button_handler(message: Message):
     if _is_duplicate(message):
         return
     await _advance_and_send(message.peer_id)
+
+
+# Inline callback-кнопки новых карточек: like/skip показывают snackbar и не
+# создают новых сообщений в чате; «Следующая» присылает следующую карточку.
+@bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
+async def message_event_handler(event: MessageEvent):
+    if _is_duplicate_event(event):
+        return
+    payload = _payload_of(event)
+    action = payload.get("action")
+    peer_id = int(getattr(event, "peer_id", 0) or 0)
+    user_id = int(getattr(event, "user_id", 0) or 0)
+
+    if action in ("like", "skip"):
+        event_id = _event_id_from_payload(payload)
+        if event_id is None:
+            await _ack_event(event, "Не понял, что оценить 🤔")
+            return
+        state = _get_state(peer_id)
+        async with state["lock"]:
+            current = (
+                state["queue"][state["index"]]
+                if 0 <= state["index"] < len(state["queue"])
+                else None
+            )
+        if current is None or current["id"] != event_id:
+            await _ack_event(event, "Это уже не актуально 🙂")
+            return
+        if action == "like":
+            await _ack_event(event, "👍 Сохранено")
+            await _mark_event(event_id, "liked", user_id)
+        else:
+            await _ack_event(event, "👎 Пропущено")
+            await _mark_event(event_id, "skipped", user_id)
+        return
+
+    if action == "next":
+        await _ack_event(event)
+        await _advance_and_send(peer_id)
+        return
+
+    await _ack_event(event)
 
 
 # --- Резервные текстовые хендлеры (на случай ввода вручную) ---
@@ -393,28 +753,37 @@ async def fallback_text_handler(message: Message):
             else None
         )
 
-    if "лайк" in text_lower:
-        if current is None:
-            await message.answer("Нечего лайкать 🙂", random_id=_rand_id())
+    if current is None and any(
+        word in text_lower for word in ("лайк", "скип", "следующая")
+    ):
+        print(
+            f"vk_recs_bot: нет активной карточки "
+            f"(peer={message.peer_id}, text={message.text!r}, "
+            f"payload={_payload_of(message)!r})",
+            flush=True,
+        )
+        if "следующая" in text_lower:
+            await send_current_event(message.peer_id)
             return
+        # Карточка потеряна (например, после перезапуска или старый текст
+        # без payload) — не тупим, а загружаем/показываем актуальную.
+        await send_current_event(message.peer_id)
+        return
+
+    if "лайк" in text_lower:
         changed = await _mark_event(current["id"], "liked", message.from_id)
         if not changed:
             await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("👍 Лайк сохранён", random_id=_rand_id())
-        await _advance_and_send(message.peer_id)
+        await message.answer("👍 Сохранено", random_id=_rand_id())
         return
 
     if "скип" in text_lower:
-        if current is None:
-            await message.answer("Нечего пропускать 🙂", random_id=_rand_id())
-            return
         changed = await _mark_event(current["id"], "skipped", message.from_id)
         if not changed:
             await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("👎 Пропуск сохранён", random_id=_rand_id())
-        await _advance_and_send(message.peer_id)
+        await message.answer("👎 Пропущено", random_id=_rand_id())
         return
 
     if "следующая" in text_lower:
