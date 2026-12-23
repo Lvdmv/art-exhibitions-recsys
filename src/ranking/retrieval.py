@@ -27,6 +27,10 @@ ASSUMED_DURATION_SQL = "INTERVAL '1 month'"
 # Санити-фильтр для явно битых дат (например, опечатка в годе)
 MAX_EVENT_DURATION_SQL = "INTERVAL '2 years'"
 
+# Старые посты с придуманной LLM датой окончания в будущем не должны
+# попадать в актуальный пул, даже если end_date ещё не наступил.
+MAX_EVENT_AGE_SQL = "INTERVAL '12 months'"
+
 TEXT_SIMILARITY_SQL = "1 - (embedding <=> CAST(:profile AS vector))"
 IMAGE_SIMILARITY_SQL = (
     "1 - (image_embedding <=> CAST(:image_profile AS vector))"
@@ -74,6 +78,7 @@ def _build_pool_sql(with_limit: bool) -> str:
         start_date >= :today
         OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
     )
+      AND COALESCE(start_date, end_date) >= :today - {MAX_EVENT_AGE_SQL}
       AND (expert_status IS NULL OR expert_status <> 'rejected')
       AND (
         end_date IS NULL
@@ -98,7 +103,9 @@ def retrieve_candidates(
     - start_date >= сегодня -> событие ещё не началось;
     - end_date >= сегодня -> событие идёт;
     - end_date IS NULL -> считаем end_date = start_date + 1 month;
-    - end_date > start_date + 2 года -> отбрасываем как битую дату.
+    - end_date > start_date + 2 года -> отбрасываем как битую дату;
+    - start_date старше 12 месяцев -> отбрасываем (старые посты с
+      недостоверной датой окончания).
 
     Порядок: сначала идущие сейчас (по дате окончания — раньше закончится
     выше), затем предстоящие по дате начала. Колонка effective_end_date —

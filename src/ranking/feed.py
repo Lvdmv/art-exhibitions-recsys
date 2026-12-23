@@ -40,9 +40,12 @@ EXPERT_USER_ID = 313006830
 DEFAULT_CITY = "Санкт-Петербург"
 
 # Актуальный пул для выдачи: идёт сейчас (end_date >= NOW()) или началось
-# не раньше чем 7 дней назад.
+# не раньше чем 7 дней назад; старые события (старше 12 месяцев) не
+# показываем даже при end_date в будущем — это обычно ошибка парсинга/LLM.
 ACTUAL_POOL_SQL = (
-    "(e.end_date >= NOW() OR e.start_date >= NOW() - INTERVAL '7 days')"
+    "((e.end_date >= NOW() OR e.start_date >= NOW() - INTERVAL '7 days')"
+    " AND COALESCE(e.start_date, e.end_date)"
+    " >= NOW() - INTERVAL '12 months')"
 )
 
 # Веса сигналов для content-based профиля: like — явный интерес,
@@ -316,11 +319,24 @@ def _click_weight(row) -> float:
     return 0.0
 
 
+def _event_tags(category) -> list[str]:
+    """Теги события из category (через запятую/слэш/точку с запятой)."""
+    result = []
+    for part in (
+        str(category or "").replace(";", ",").replace("/", ",").split(",")
+    ):
+        tag = part.strip()
+        if tag and tag not in result:
+            result.append(tag)
+    return result
+
+
 def _load_positive_profile(user_id: int):
     """Взвешенные средние text/image-векторы по click/like пользователя.
 
     like весит LIKE_WEIGHT, click — CLICK_WEIGHT; шумные click по пустым
-    карточкам отбрасываются. Возвращает (has_positive, text, image).
+    карточкам отбрасываются. Возвращает
+    (has_positive, text_profile, image_profile, profile_tags).
     """
     with engine.connect() as conn:
         rows = conn.execute(
@@ -328,7 +344,7 @@ def _load_positive_profile(user_id: int):
                 SELECT ui.action, ui.meta,
                        e.embedding AS text_vec,
                        e.image_embedding AS image_vec,
-                       e.image_url, e.summary
+                       e.image_url, e.summary, e.category
                 FROM user_interactions ui
                 JOIN events e ON e.id = ui.event_id
                 WHERE ui.user_id = :user_id
@@ -341,6 +357,7 @@ def _load_positive_profile(user_id: int):
     text_weight = 0.0
     image_acc = None
     image_weight = 0.0
+    tag_weights: dict[str, float] = {}
     meaningful = 0
 
     for row in rows:
@@ -365,6 +382,8 @@ def _load_positive_profile(user_id: int):
             arr = np.asarray(image_vec, dtype=float)
             image_acc = arr * weight if image_acc is None else image_acc + arr * weight
             image_weight += weight
+        for tag in _event_tags(row.get("category")):
+            tag_weights[tag] = tag_weights.get(tag, 0.0) + weight
 
     text_profile = (
         (text_acc / text_weight).tolist()
@@ -376,7 +395,60 @@ def _load_positive_profile(user_id: int):
         if image_acc is not None and image_weight > 0
         else None
     )
-    return meaningful > 0, text_profile, image_profile
+    return meaningful > 0, text_profile, image_profile, tag_weights
+
+
+def _build_explanation(
+    event,
+    mode: str,
+    profile_tags: dict[str, float],
+    city: str,
+    today: date | None = None,
+) -> dict:
+    """Числовые причины, почему событие попало в выдачу (для «🔍 Почему?»)."""
+    today = today or date.today()
+    start = _to_date(event.get("start_date")) or _to_date(
+        event.get("image_start_date")
+    )
+    end = _to_date(event.get("end_date")) or _to_date(
+        event.get("image_end_date")
+    )
+    days_left = (end - today).days if end else None
+    days_to_start = (start - today).days if start else None
+
+    city_value = str(event.get("city") or "").strip()
+    city_match = bool(city_value) and (
+        city_value == city
+        or (city == "Санкт-Петербург" and city_value == "СПб")
+    )
+
+    similarity = event.get("similarity")
+    similarity_val = (
+        round(float(similarity), 4) if similarity is not None else None
+    )
+    expert_likes = int(event.get("expert_likes") or 0)
+    tags = _event_tags(event.get("category"))
+    matched_tags = [tag for tag in tags if tag in profile_tags]
+
+    if mode == "content_based":
+        score = similarity_val if similarity_val is not None else 0.0
+    else:
+        score = float(expert_likes)
+
+    return {
+        "mode": mode,
+        "score": score,
+        "similarity": similarity_val,
+        "city": city_value or None,
+        "city_match": city_match,
+        "days_left": days_left,
+        "days_to_start": days_to_start,
+        "start_date": start.isoformat() if start else None,
+        "end_date": end.isoformat() if end else None,
+        "expert_likes": expert_likes,
+        "tags": tags,
+        "matched_tags": matched_tags,
+    }
 
 
 def _load_interacted_event_ids(user_id: int) -> set[int]:
@@ -509,8 +581,8 @@ def get_feed(
     city: str = DEFAULT_CITY,
 ) -> dict:
     """Персональная подборка: {"mode": ..., "events": [...]}."""
-    has_positive, text_profile, image_profile = _load_positive_profile(
-        user_id
+    has_positive, text_profile, image_profile, profile_tags = (
+        _load_positive_profile(user_id)
     )
     if not has_positive or (
         text_profile is None and image_profile is None
@@ -528,11 +600,69 @@ def get_feed(
         exclude,
         city=city,
     )
+    top_events = events[: max(int(limit), 0)]
+    for event in top_events:
+        event["explain"] = _build_explanation(
+            event, mode, profile_tags, city
+        )
     return {
         "mode": mode,
-        "events": events[: max(int(limit), 0)],
+        "events": top_events,
         "total_candidates": len(events),
     }
+
+
+def explain_event(
+    user_id: int,
+    event_id: int,
+    city: str = DEFAULT_CITY,
+) -> dict | None:
+    """Причины показа события для «🔍 Почему?» (пересчёт без состояния)."""
+    has_positive, text_profile, image_profile, profile_tags = (
+        _load_positive_profile(user_id)
+    )
+    if not has_positive or (
+        text_profile is None and image_profile is None
+    ):
+        text_profile = None
+        image_profile = None
+
+    if text_profile is not None or image_profile is not None:
+        mode = "content_based"
+        similarity, sim_params = profile_similarity(
+            text_profile, image_profile
+        )
+    else:
+        mode = "cold_start"
+        similarity, sim_params = "NULL::double precision", {}
+
+    sql = text(f"""
+        SELECT e.id, e.title, e.url, e.summary, e.category,
+               e.city, e.address, e.start_date, e.end_date, e.image_url,
+               e.source, e.source_id, e.image_start_date, e.image_end_date,
+               {similarity} AS similarity,
+               COALESCE(pop.likes, 0) AS expert_likes
+        FROM events e
+        LEFT JOIN (
+            SELECT event_id, count(*) AS likes
+            FROM user_interactions
+            WHERE user_id = :expert_id
+              AND action = 'like'
+            GROUP BY event_id
+        ) pop ON pop.event_id = e.id
+        WHERE e.id = :event_id
+    """)
+    params = {
+        "event_id": int(event_id),
+        "expert_id": int(EXPERT_USER_ID),
+        **sim_params,
+    }
+    with engine.connect() as conn:
+        row = conn.execute(sql, params).mappings().first()
+    if row is None:
+        return None
+    event = dict(row)
+    return _build_explanation(event, mode, profile_tags, city)
 
 
 def save_photo_attachment(event_id: int, attachment: str) -> None:
