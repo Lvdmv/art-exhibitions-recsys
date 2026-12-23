@@ -39,11 +39,16 @@ EXPERT_USER_ID = 313006830
 
 DEFAULT_CITY = "Санкт-Петербург"
 
-# Актуальный пул для выдачи: идёт сейчас (end_date >= NOW()) или началось
-# не раньше чем 7 дней назад; старые события (старше 12 месяцев) не
+# Актуальный пул для выдачи: событие ещё не закончилось (end_date >= сегодня,
+# сравниваем с CURRENT_DATE, чтобы события, заканчивающиеся сегодня, оставались
+# до конца дня) либо дата окончания неизвестна и оно началось не раньше чем
+# 7 дней назад. Реально прошедшие события (end_date < сегодня) не показываем
+# даже при недавнем start_date. Старые события (старше 12 месяцев) не
 # показываем даже при end_date в будущем — это обычно ошибка парсинга/LLM.
 ACTUAL_POOL_SQL = (
-    "((e.end_date >= NOW() OR e.start_date >= NOW() - INTERVAL '7 days')"
+    "((e.end_date >= CURRENT_DATE"
+    " OR (e.end_date IS NULL"
+    " AND e.start_date >= NOW() - INTERVAL '7 days'))"
     " AND COALESCE(e.start_date, e.end_date)"
     " >= NOW() - INTERVAL '12 months')"
 )
@@ -574,6 +579,27 @@ def _fetch_candidates(
     return mode, events
 
 
+def rank_candidates(
+    events,
+    mode: str,
+    user_id: int | None = None,
+    profile_tags: dict | None = None,
+    city: str = DEFAULT_CITY,
+    today: date | None = None,
+):
+    """Интерфейс второго этапа ранжирования (сейчас identity).
+
+    На вход приходят уже отфильтрованные и дедуплицированные кандидаты
+    с полями similarity, expert_likes, category, city, start_date/end_date.
+    Пока просто возвращает их в текущем порядке (retrieval-only).
+    Позже сюда можно подключить CatBoost или rule-based ранкер: обучить
+    на expert_status/user_interactions и пересортировать список, добавив
+    поле score. Важно сохранить возврат списка событий, чтобы get_feed()
+    продолжил строить explain для верхушки.
+    """
+    return list(events)
+
+
 def get_feed(
     user_id: int,
     limit: int = 5,
@@ -598,6 +624,13 @@ def get_feed(
         text_profile,
         image_profile,
         exclude,
+        city=city,
+    )
+    events = rank_candidates(
+        events,
+        mode,
+        user_id=user_id,
+        profile_tags=profile_tags,
         city=city,
     )
     top_events = events[: max(int(limit), 0)]

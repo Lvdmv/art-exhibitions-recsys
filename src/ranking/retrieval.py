@@ -94,6 +94,29 @@ POOL_SQL = text(_build_pool_sql(with_limit=True))
 POOL_ALL_SQL = text(_build_pool_sql(with_limit=False))
 
 
+def retrieve_collaborative_candidates(
+    user_id: int,
+    limit: Optional[int] = DEFAULT_POOL_SIZE,
+    exclude_ids=(),
+    city: Optional[str] = None,
+) -> Optional[list[dict]]:
+    """Второй источник кандидатов: collaborative (ALS / ItemKNN).
+
+    Пока выключен и возвращает None. Точка подключения на будущее:
+    когда накопится достаточно user_interactions (несколько пользователей,
+    сотни общих событий), здесь нужно обучить/загрузить модель и вернуть
+    список кандидатов вида::
+
+        {"id": <event_id>, "source": "collaborative",
+         "collaborative_score": <float>}
+
+    с теми же ограничениями пула (актуальность, город, не rejected,
+    exclude_ids). В feed.py кандидаты из этого источника можно будет
+    объединять с content-based/current-пулом до вызова rank_candidates().
+    """
+    return None
+
+
 def retrieve_candidates(
     limit: Optional[int] = DEFAULT_POOL_SIZE,
     today: Optional[date] = None,
