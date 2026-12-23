@@ -513,15 +513,15 @@ def _card_keyboard(event_id: int) -> str:
     )
     keyboard.row()
     keyboard.add(
+        Callback("Следующая", payload={"action": "next"}),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.add(
         Callback(
             "🔍 Почему?",
             payload={"action": "why", "event_id": event_id},
         ),
         color=KeyboardButtonColor.SECONDARY,
-    )
-    keyboard.add(
-        Callback("Следующая", payload={"action": "next"}),
-        color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
         Callback("🔄 Обновить", payload={"action": "refresh"}),
