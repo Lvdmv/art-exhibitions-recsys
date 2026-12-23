@@ -32,6 +32,7 @@ from vkbottle.bot import Bot, Message, MessageEvent
 
 from src.feedback import log_interaction
 from src.ranking.feed import (
+    explain_event,
     get_event_announce,
     get_feed,
     save_photo_attachment,
@@ -189,6 +190,8 @@ def _get_state(peer_id: int) -> dict:
         state = {
             "shown": set(),
             "lock": asyncio.Lock(),
+            # event_id -> объяснение/метрики показа (для логов и «Почему?»)
+            "event_meta": {},
         }
         user_state[peer_id] = state
     return state
@@ -418,6 +421,72 @@ def format_card(event, today: date | None = None) -> str:
     return "\n".join(lines)
 
 
+def format_explanation(meta: dict) -> str:
+    """Текст ответа на «🔍 Почему?»: числовые причины показа события."""
+    lines = ["🔍 Почему эта выставка?"]
+    mode = meta.get("mode")
+    if mode == "content_based":
+        lines.append("Режим: подбор по вашему профилю (лайки/клики)")
+        similarity = meta.get("similarity")
+        if similarity is not None:
+            lines.append(
+                f"Сходство с профилем (cosine): {float(similarity):.4f}"
+            )
+        else:
+            lines.append("Сходство с профилем: нет данных")
+    else:
+        lines.append("Режим: холодный старт (лайков/кликов пока нет)")
+        days_to_start = meta.get("days_to_start")
+        start_date = meta.get("start_date") or "не указана"
+        if days_to_start is None:
+            lines.append(f"Дата начала: {start_date}")
+        elif days_to_start > 0:
+            lines.append(
+                f"Дата начала: {start_date} (через {days_to_start} дн.)"
+            )
+        elif days_to_start == 0:
+            lines.append(f"Дата начала: {start_date} (сегодня)")
+        else:
+            lines.append(
+                f"Дата начала: {start_date} "
+                f"({abs(days_to_start)} дн. назад)"
+            )
+
+    city = meta.get("city") or "не указан"
+    city_match = bool(meta.get("city_match"))
+    lines.append(
+        f"Город: {city} ({'совпадает' if city_match else 'не совпадает'})"
+    )
+
+    days_left = meta.get("days_left")
+    end_date = meta.get("end_date")
+    if days_left is None:
+        lines.append("Окончание: не указано (считаем +1 месяц)")
+    elif days_left >= 0:
+        lines.append(
+            f"До окончания: {days_left} дн. (до {end_date})"
+        )
+    else:
+        lines.append(f"Окончание: {end_date} (уже прошло)")
+
+    lines.append(
+        f"Популярность у эксперта: {int(meta.get('expert_likes') or 0)} ❤️"
+    )
+
+    matched = meta.get("matched_tags") or []
+    tags = meta.get("tags") or []
+    if matched:
+        lines.append(f"Совпавшие теги: {', '.join(matched)}")
+    elif tags:
+        lines.append(
+            f"Теги события: {', '.join(tags)} "
+            f"(совпадений с профилем нет)"
+        )
+    else:
+        lines.append("Теги: нет")
+    return "\n".join(lines)
+
+
 def _card_keyboard(event_id: int) -> str:
     # В inline-клавиатуре VK допустимы только callback-кнопки.
     keyboard = Keyboard(one_time=False, inline=True)
@@ -443,6 +512,13 @@ def _card_keyboard(event_id: int) -> str:
         color=KeyboardButtonColor.NEGATIVE,
     )
     keyboard.row()
+    keyboard.add(
+        Callback(
+            "🔍 Почему?",
+            payload={"action": "why", "event_id": event_id},
+        ),
+        color=KeyboardButtonColor.SECONDARY,
+    )
     keyboard.add(
         Callback("Следующая", payload={"action": "next"}),
         color=KeyboardButtonColor.PRIMARY,
@@ -537,6 +613,34 @@ def _click_meta(info: dict | None) -> dict:
     }
 
 
+def _ranking_meta(target, event_id: int) -> dict:
+    """Метрики/объяснение показа события из памяти сессии peer'а."""
+    state = user_state.get(_peer_id_of(target))
+    if not state:
+        return {}
+    meta = state.get("event_meta", {}).get(int(event_id))
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+async def _resolve_ranking_meta(target, event_id: int) -> dict:
+    """Метрики показа: из памяти, а если бот перезапускался — пересчёт."""
+    meta = _ranking_meta(target, event_id)
+    if meta:
+        return meta
+    try:
+        meta = await asyncio.to_thread(
+            explain_event, _user_id_of(target), int(event_id)
+        )
+    except Exception as e:
+        print(
+            f"vk_bot: не удалось пересчитать объяснение "
+            f"event={event_id}: {e}",
+            flush=True,
+        )
+        return {}
+    return dict(meta) if meta else {}
+
+
 async def _send_next(target, fresh: bool = False) -> None:
     """Отправляет ровно одну следующую карточку (с афишей, если есть).
 
@@ -575,6 +679,8 @@ async def _send_next(target, fresh: bool = False) -> None:
 
         event = events[0]
         state["shown"].add(event["id"])
+        ranking_meta = dict(event.get("explain") or {})
+        state["event_meta"][event["id"]] = ranking_meta
         text_content = format_card(event)
 
         # 1) Кэш из БД — сразу attachment без скачивания/загрузки.
@@ -624,6 +730,9 @@ async def _send_next(target, fresh: bool = False) -> None:
             attachment=attachment,
         )
         send_dt = time.perf_counter() - t_send
+        await asyncio.to_thread(
+            _log_action, target, event["id"], "view", ranking_meta
+        )
         print(
             f"vk_bot: тайминги peer={peer_id} event={event['id']} "
             f"feed={feed_dt:.2f}s photo={photo_dt:.2f}s({photo_status}) "
@@ -653,7 +762,10 @@ async def _handle_like(target, payload: dict) -> None:
     if event_id is None:
         await _send_to(_peer_id_of(target), "Не понял, что понравилось 🤔")
         return
-    await asyncio.to_thread(_log_action, target, event_id, "like")
+    meta = await _resolve_ranking_meta(target, event_id)
+    await asyncio.to_thread(
+        _log_action, target, event_id, "like", meta or None
+    )
 
 
 async def _handle_skip(target, payload: dict) -> None:
@@ -662,7 +774,10 @@ async def _handle_skip(target, payload: dict) -> None:
     if event_id is None:
         await _send_to(_peer_id_of(target), "Не понял, что пропустить 🤔")
         return
-    await asyncio.to_thread(_log_action, target, event_id, "skip")
+    meta = await _resolve_ranking_meta(target, event_id)
+    await asyncio.to_thread(
+        _log_action, target, event_id, "skip", meta or None
+    )
 
 
 async def _handle_click(target, payload: dict) -> None:
@@ -673,10 +788,28 @@ async def _handle_click(target, payload: dict) -> None:
         await _send_to(_peer_id_of(target), "Не понял, какой анонс открыть 🤔")
         return
     info = await asyncio.to_thread(get_event_announce, event_id)
+    ranking_meta = await _resolve_ranking_meta(target, event_id)
+    meta = {**_click_meta(info), **ranking_meta}
     await asyncio.to_thread(
-        _log_action, target, event_id, "click", _click_meta(info)
+        _log_action, target, event_id, "click", meta
     )
     await _send_announce(target, event_id, info)
+
+
+async def _send_why(target, payload: dict) -> None:
+    """Отвечает на «🔍 Почему?» числовыми причинами показа."""
+    event_id = _event_id_from_payload(payload)
+    if event_id is None:
+        await _send_to(_peer_id_of(target), "Не понял, о какой выставке вопрос 🤔")
+        return
+    meta = await _resolve_ranking_meta(target, event_id)
+    if not meta:
+        await _send_to(
+            _peer_id_of(target),
+            "Не нашёл данные для объяснения 🤔",
+        )
+        return
+    await _send_to(_peer_id_of(target), format_explanation(meta))
 
 
 # --- Обработчики ---
@@ -805,6 +938,11 @@ async def message_event_handler(event: MessageEvent):
     if action in ("click", "read"):
         await _ack_event(event)
         await _handle_click(event, payload)
+        return
+
+    if action == "why":
+        await _ack_event(event)
+        await _send_why(event, payload)
         return
 
     if action in ("next", "more"):

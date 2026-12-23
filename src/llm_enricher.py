@@ -5,7 +5,7 @@ from sqlalchemy import text
 from src.database.db import engine
 from datetime import datetime
 import config
-from src.utils import validate_dates
+from src.utils import is_date_confirmed, validate_dates
 
 _LLM_GARBAGE_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
 _PLACEHOLDER_DATE_RE = re.compile(r"\bYYYY-MM-DD\b", re.IGNORECASE)
@@ -92,13 +92,29 @@ def build_update_params(row, extracted):
     if start_val is None:
         start_val = parse_date(extracted.get("start_date"))
     end_val = row.get("end_date")
+    end_from_llm = False
     if end_val is None:
         end_val = row.get("image_end_date")
     if end_val is None:
         end_val = parse_date(extracted.get("end_date"))
+        end_from_llm = end_val is not None
     start_val, end_val = validate_dates(
         start_val, end_val, row["published_at"]
     )
+    if end_from_llm and end_val is not None and not is_date_confirmed(
+        row.get("raw_text"),
+        end_val,
+        reference_date=start_val or row.get("published_at"),
+        image_date=row.get("image_end_date"),
+    ):
+        # LLM указала дату окончания, которой нет в тексте поста (часто
+        # придуманный год или «последние три дня» -> случайная дата).
+        # Не сохраняем неподтверждённую дату: событие получит +1 месяц.
+        print(
+            f"  WARNING: ID {row.get('id')}: неподтверждённый end_date "
+            f"{end_val} от LLM сброшен в NULL"
+        )
+        end_val = None
 
     title_val = clean_llm_text(extracted.get("title"))
     if not title_val:
@@ -138,11 +154,20 @@ def build_update_params(row, extracted):
         "id": row["id"],
     }
 
-def extract_with_llm(raw_text: str, image_hint: str = ""):
-    """Просит локальную модель извлечь данные и вернуть JSON."""
+def extract_with_llm(
+    raw_text: str, image_hint: str = "", reference_date=None
+):
+    """Просит локальную модель извлечь данные и вернуть JSON.
+
+    reference_date — дата публикации поста: от неё, а не от «сегодня»,
+    отсчитываются годы у дат без года, чтобы старые посты не получали
+    даты окончания в будущем.
+    """
     if not raw_text:
         return None
 
+    ref = reference_date or datetime.now()
+    ref_iso = _format_date(ref)
     image_hint_block = image_hint or "нет"
     # Промпт (инструкция) для модели
     prompt = f"""
@@ -161,7 +186,8 @@ def extract_with_llm(raw_text: str, image_hint: str = ""):
             {image_hint_block}
 
             ВАЖНО: 
-            - Сегодняшняя дата: {datetime.now().date().isoformat()}. Если год не указан, используй ближайший подходящий год, не в прошлом.
+            - Дата публикации поста: {ref_iso}. Если год у даты события не указан в тексте или на афише, используй год из даты публикации; если месяц события раньше месяца публикации — следующий год. Не используй сегодняшнюю дату и не придумывай год «на будущее».
+            - Если дата начала или окончания явно не указана в тексте/на афише — оставь поле пустым, не придумывай дату (например, не превращай «последние три дня» в конкретную дату).
             - Весь ответ должен быть строго на РУССКОМ языке.
             - В поле "summary" не должно быть повторов названия (title).
             - В поле "title" не должно быть повторов summary.
@@ -250,8 +276,10 @@ def enrich_with_llm():
                 f"до {len(raw_text_short)} символов"
             )
 
-        # Отправляем в модель
-        extracted = extract_with_llm(raw_text_short, image_hint)
+        # Отправляем в модель (отсчёт годов — от даты публикации поста)
+        extracted = extract_with_llm(
+            raw_text_short, image_hint, reference_date=row["published_at"]
+        )
 
         # Если модель поняла, что это не выставка (пустой JSON)
         if not extracted:
