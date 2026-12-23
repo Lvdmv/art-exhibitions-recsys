@@ -65,6 +65,10 @@ Serving:
   приоритет у сайта), группировка по галереям и сортировка по датам.
 ```
 
+В персональной выдаче (`src/ranking/feed.py`) пул дополнительно отсекает уже прошедшие события: `end_date < CURRENT_DATE` не показывается даже при недавнем `start_date` (события, заканчивающиеся сегодня, остаются до конца дня; при `end_date IS NULL` допускаются начавшиеся за последние 7 дней). События старше 12 месяцев исключаются.
+
+Второй этап ранжирования вынесен в интерфейс `feed.rank_candidates(events, mode, user_id, profile_tags, city, today)` — сейчас это identity (retrieval-only). Второй источник кандидатов — `retrieval.retrieve_collaborative_candidates(...)`, пока возвращает `None`. Оба хука оставлены под будущие ALS/ItemKNN и CatBoost/rule-based ранкер; сейчас они не подключены.
+
 Ранкер CatBoost (`src/ranking/predictor.py`, `ranker_model.pkl`, `catboost_info/`) — **задел под будущее ранжирование**: он обучается `train_ranker.py`, но в текущей выдаче не используется. Перед подключением надо исправить рассинхрон признаков (обучение на 4, `predictor.py` строит 3).
 
 ---
@@ -241,7 +245,11 @@ python -m src.feedback --migrate-expert <VK_USER_ID>
 - [x] Гибридный retrieval (текст + CLIP), дедупликация дублей, фильтр `rejected`.
 - [x] VK-бот выдачи и VK-бот разметки.
 - [x] Автоматический ежедневный запуск через Airflow.
-- [ ] Подключение обученного CatBoost-ранкера (задел: `predictor.py`, `ranker_model.pkl`).
+- [x] Хуки под будущее ранжирование: `rank_candidates` (identity) и `retrieve_collaborative_candidates` (`None`).
+- [ ] Веса text/CLIP (`IMAGE_SIMILARITY_WEIGHT`) пересчитать по leave-one-user-out, когда появится несколько пользователей (сейчас 0.5; 0.6/0.4 — только после накопления skip/лайков).
+- [ ] Collaborative-кандидаты (ALS / ItemKNN) в `retrieve_collaborative_candidates` и объединение с content-based пулом (нужно несколько пользователей и сотни пересечений).
+- [ ] CatBoost или rule-based ранкер внутри `rank_candidates` (обучение на `expert_status` + `user_interactions`; rule-based бонусы тег/`expert_likes`/`days_left` сейчас не включаем — переобучение на 1 пользователе).
+- [ ] При росте пула до десятков тысяч событий — HNSW top-K с `LIMIT`/`ef_search` и SQL-фильтры/дедуп до ANN (сейчас полный скан ~7 мс на ~160 кандидатах).
 - [ ] Telegram-бот как альтернативный интерфейс (в планах).
 
 ---
