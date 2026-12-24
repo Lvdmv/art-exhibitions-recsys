@@ -1,5 +1,12 @@
+import os
 import subprocess
 import sys
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+ENABLE_LLM = os.getenv("ENABLE_LLM", "true").strip().lower() not in ("0", "false", "no", "off")
 
 
 def run_step(script_name, description, extra_args=None):
@@ -29,19 +36,22 @@ if __name__ == "__main__":
     # 2. Фильтрация мусора
     run_step("src.filter_events", "Фильтрация мусора (навигация, аудиогиды)")
 
-    # 3. Даты и метаданные с афиш через vision-модель (только VK, актуальный пул)
-    run_step(
-        "src.image_dates",
-        "Извлечение названия, автора и дат с афиш",
-        extra_args=["--pool-only"],
-    )
+    if ENABLE_LLM:
+        # 3. Даты и метаданные с афиш через vision-модель (только VK, актуальный пул)
+        run_step(
+            "src.image_dates",
+            "Извлечение названия, автора и дат с афиш",
+            extra_args=["--pool-only"],
+        )
 
-    # 4. LLM-обогащение (Qwen получает проверенные данные с афиши как подсказку)
-    run_step(
-        "src.llm_enricher",
-        "LLM-обогащение (Qwen 2.5)",
-        extra_args=["modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"]
-    )
+        # 4. LLM-обогащение (Qwen получает проверенные данные с афиши как подсказку)
+        run_step(
+            "src.llm_enricher",
+            "LLM-обогащение (Qwen 2.5)",
+            extra_args=["modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"]
+        )
+    else:
+        print("\nENABLE_LLM=false: шаги image_dates и llm_enricher пропущены")
 
     # 5. Генерация эмбеддингов
     run_step("src.generate_embeddings", "Генерация эмбеддингов")

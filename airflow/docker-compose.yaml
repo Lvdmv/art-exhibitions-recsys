@@ -59,7 +59,7 @@ services:
     <<: *airflow-common
     command: webserver
     ports:
-      - "${AIRFLOW_HTTP_PORT:-8080}:8080"
+      - "${AIRFLOW_BIND:-127.0.0.1}:${AIRFLOW_HTTP_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
       interval: 30s

@@ -125,6 +125,7 @@ VK_ACCESS_TOKEN=токен_для_парсинга
 VK_GROUP_TOKEN=токен_сообщества_бота_выдачи
 VK_RECS_GROUP_TOKEN=токен_сообщества_бота_разметки
 
+ENABLE_LLM=false   # true — если Ollama доступна (image_dates + llm_enricher); false — VPS без LLM
 # OLLAMA_HOST=http://host.docker.internal:11434   # для контейнеров Airflow
 
 AIRFLOW_UID=50000
@@ -133,9 +134,10 @@ AIRFLOW_SECRET_KEY=change_me_random_secret
 _AIRFLOW_WWW_USER_USERNAME=airflow
 _AIRFLOW_WWW_USER_PASSWORD=change_me_airflow_password
 AIRFLOW_HTTP_PORT=8080
+AIRFLOW_BIND=127.0.0.1
 ```
 
-`docker-compose.yml` подставляет `POSTGRES_USER/PASSWORD/DB` из `.env` (фолбэки — `user/password/exhibitions`). Если том `postgres_data` уже создан, смена `POSTGRES_PASSWORD` в `.env` пароль в БД не изменит. `POSTGRES_BIND=127.0.0.1` публикует порт Postgres только на localhost. Полный список переменных с комментариями — в `.env.example`.
+`docker-compose.yml` подставляет `POSTGRES_USER/PASSWORD/DB` из `.env` (фолбэки — `user/password/exhibitions`). Если том `postgres_data` уже создан, смена `POSTGRES_PASSWORD` в `.env` пароль в БД не изменит. `POSTGRES_BIND=127.0.0.1` публикует порт Postgres только на localhost. `AIRFLOW_BIND=127.0.0.1` публикует Airflow только на localhost (доступ через SSH-туннель). `ENABLE_LLM=false` пропускает `image_dates` и `llm_enricher` в DAG и `pipeline.py`. Полный список переменных с комментариями — в `.env.example`.
 
 ### 3. База данных и модели
 
@@ -254,10 +256,20 @@ docker compose --env-file ../.env up -d --build
 
 Порядок для чистого Linux-сервера (Ubuntu 22.04/24.04) с Docker Engine и плагином `docker compose`. Сам VPS и домены здесь не настраиваются — только шаги деплоя проекта.
 
-### 1. Требования и клонирование
+### 1. Создание ВМ и клонирование
 
-* 2+ vCPU, 4+ ГБ RAM (Airflow + CLIP/torch требуют памяти), 20+ ГБ диска; для локальной Ollama с Qwen 2.5 7B и `qwen2.5vl:7b` — GPU от 8–12 ГБ VRAM.
-* Установите Docker Engine, `docker compose` и `git`.
+* Вариант 1: **VPS только для Postgres + Airflow + ботов + парсинга/эмбеддингов, без LLM**. Рекомендуемая конфигурация: **8 ГБ RAM / 2 vCPU / 40–60 ГБ NVMe** (комфортно; минимум 4 ГБ RAM + swap). LLM/vision (`image_dates`, `llm_enricher`) выполняются локально на ПК или вручную.
+* Создайте Ubuntu 22.04/24.04 ВМ у провайдера (например, Timeweb/Selectel/Hetzner), добавьте SSH-ключ, откройте наружу только SSH (22); порты 5432/8080/11434 не открывайте.
+* Установите Docker Engine, плагин `docker compose` и `git`:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git ca-certificates curl
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker "$USER"   # перелогиньтесь
+docker --version && docker compose version
+```
+
 * Клонируйте репозиторий и перейдите в него:
 
 ```bash
@@ -273,36 +285,91 @@ chmod 600 .env
 nano .env
 ```
 
-Обязательно заполните:
+Обязательно заполните/проверьте для VPS:
 
-* `POSTGRES_PASSWORD` — надёжный пароль **до первого** `docker compose up -d` (пользователь/БД создаются при инициализации тома);
+* `POSTGRES_USER`, `POSTGRES_PASSWORD` (надёжный пароль **до первого** `docker compose up -d`; при уже созданном томе смена в `.env` пароль в БД не изменит), `POSTGRES_DB`;
+* `POSTGRES_HOST=localhost`, `POSTGRES_PORT=5432`, `POSTGRES_BIND=127.0.0.1` — порт Postgres только на localhost;
 * `VK_ACCESS_TOKEN`, `VK_GROUP_TOKEN`, `VK_RECS_GROUP_TOKEN`;
-* `AIRFLOW_UID=$(id -u)` (и при необходимости `AIRFLOW_GID=$(id -g)`), `AIRFLOW_SECRET_KEY` (`openssl rand -hex 32`), `_AIRFLOW_WWW_USER_USERNAME` / `_AIRFLOW_WWW_USER_PASSWORD`;
-* при необходимости `OLLAMA_HOST` (см. п. 4).
+* `ENABLE_LLM=false` — VPS без локальной LLM/vision (DAG пропускает `image_dates` и `llm_enricher`);
+* `AIRFLOW_UID=$(id -u)`, `AIRFLOW_GID=$(id -g)` (обычно 0), `AIRFLOW_SECRET_KEY=$(openssl rand -hex 32)`, `_AIRFLOW_WWW_USER_USERNAME`, `_AIRFLOW_WWW_USER_PASSWORD`;
+* `AIRFLOW_HTTP_PORT=8080`, `AIRFLOW_BIND=127.0.0.1` — доступ к Airflow только через SSH-туннель/Tailscale;
+* `OLLAMA_HOST`/`OLLAMA_API_KEY` можно не задавать (на VPS LLM-шаги выключены; при необходимости удалённой Ollama — см. п. 4).
 
 `.env`, `backups/` и логи не коммитятся (см. `.gitignore`).
 
-### 3. База данных, схема и боты
+### 3. База данных, перенос с ПК, боты
+
+Экспортируйте текущую БД на ПК (custom-format `pg_dump -Fc`) и перенесите дамп на VPS:
+
+```powershell
+# На Windows-ПК (контейнер art_exhibitions_db должен быть запущен):
+.\scripts\export_db.ps1 -OutFile backups\exhibitions_transfer.dump
+scp backups\exhibitions_transfer.dump user@VPS_IP:/opt/art-exhibitions-recsys/backups/
+```
+
+На Linux-ПК вместо `.ps1`: `bash scripts/export_db.sh backups/exhibitions_transfer.dump`.
+
+На VPS:
 
 ```bash
-# Только PostgreSQL (pgvector/pg15), порт опубликован на 127.0.0.1:5432
+# 1) Только PostgreSQL (pgvector/pg15), порт опубликован на 127.0.0.1:5432
 docker compose up -d
 docker compose ps
 
-# Собрать образ ботов и один раз создать/обновить схему БД
-docker compose --profile bots build
-docker compose --profile bots run --rm --no-deps vk_bot \
-  python -c "from src.database.db import init_db; init_db()"
+# 2) Импорт дампа с ПК (схема, данные, expert_status, user_interactions, эмбеддинги).
+#    Если дампа нет (чистая установка) — вместо импорта создайте схему:
+#    docker compose --profile bots run --rm --no-deps vk_bot \
+#      python -c "from src.database.db import init_db; init_db()"
+mkdir -p backups
+bash scripts/import_db.sh backups/exhibitions_transfer.dump
 
-# Запустить оба VK-бота (24/7, restart: unless-stopped)
+# 3) Собрать образ ботов и запустить оба VK-бота (24/7, restart: unless-stopped)
+docker compose --profile bots build
 docker compose --profile bots up -d --build
 ```
 
+`import_db.sh` копирует дамп в контейнер, проверяет формат (`pg_restore --list`) и восстанавливает с `--clean --if-exists --no-owner` (на Linux-ПК также доступен `scripts/import_db.ps1`). Восстановление делайте до запуска ботов/Airflow; при повторном импорте на работающей БД сначала остановите ботов и Airflow (`docker compose --profile bots stop vk_bot vk_recs_bot`, в `airflow/` — `docker compose --env-file ../.env stop airflow-webserver airflow-scheduler`).
+
 Сервисы ботов вынесены в профиль `bots`, поэтому обычный `docker compose up -d` поднимает только БД и не конфликтует с локально запущенными ботами. Контейнеры ботов ходят в БД по `POSTGRES_HOST=db` (переопределяется в compose).
 
-### 4. Ollama / LLM и vision
+### 4. DAG без LLM (`ENABLE_LLM=false`) и локальные LLM/vision
 
-Пайплайну нужны две модели (см. `config.py`):
+Флаг `ENABLE_LLM` читается при парсинге DAG из окружения контейнера Airflow (передаётся через `env_file: ../.env`) и из окружения `pipeline.py` (`.env`):
+
+* **`ENABLE_LLM=false` (VPS)** — в DAG остаются `parse_galleries → parse_vk → filter_events → generate_embeddings → generate_image_embeddings`; задачи `image_dates` и `llm_qwen` в DAG не создаются (и пропускаются в `pipeline.py`). Ollama на VPS не нужна, образ Airflow CPU-only.
+* **`ENABLE_LLM=true` (ПК с Ollama)** — полная цепочка из 7 задач: `parse_galleries → parse_vk → filter_events → image_dates → llm_qwen → generate_embeddings → generate_image_embeddings`.
+* Если переменная не задана, в коде используется `true` (обратная совместимость); в `.env.example` стоит `false` для VPS.
+
+После изменения `ENABLE_LLM` в `.env` пересоздайте контейнеры Airflow (`cd airflow && docker compose --env-file ../.env up -d`), чтобы scheduler перечитал окружение.
+
+Проверка состава задач после запуска Airflow:
+
+```bash
+cd airflow
+docker compose --env-file ../.env exec airflow-scheduler airflow tasks list art_exhibitions_pipeline
+# при ENABLE_LLM=false: parse_galleries, parse_vk, filter_events, generate_embeddings, generate_image_embeddings
+# при ENABLE_LLM=true:  плюс image_dates и llm_qwen
+```
+
+**Локальные LLM/vision на ПК (вручную, к БД на VPS через SSH-туннель):**
+
+```powershell
+# На ПК: туннель к Postgres VPS на локальный порт 5433 (чтобы не конфликтовать с локальным Docker)
+ssh -L 5433:127.0.0.1:5432 user@VPS_IP
+
+# В другом окне на ПК: направить локальный Python на БД VPS и локальную Ollama
+$env:POSTGRES_HOST="127.0.0.1"; $env:POSTGRES_PORT="5433"
+$env:POSTGRES_USER="user"; $env:POSTGRES_PASSWORD="<пароль VPS>"; $env:POSTGRES_DB="exhibitions"
+$env:OLLAMA_HOST="http://127.0.0.1:11434"; $env:ENABLE_LLM="true"
+.venv\Scripts\python.exe -m src.image_dates --pool-only
+.venv\Scripts\python.exe -m src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
+```
+
+После локального LLM/vision-обогащения эмбеддинги для новых записей догенерируются следующим запуском DAG на VPS (или вручную на ПК, если настроены модели CLIP/MiniLM). На VPS в `.env` при этом остаётся `ENABLE_LLM=false`.
+
+### 4a. Ollama / LLM и vision (опционально, если Ollama на VPS)
+
+Для варианта 1 (`ENABLE_LLM=false`) этот раздел не нужен. Если всё же размещаете Ollama рядом с Airflow, пайплайну нужны две модели (см. `config.py`):
 
 ```bash
 ollama pull "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
@@ -343,9 +410,14 @@ curl -fsS http://127.0.0.1:8080/health
 # связность Airflow → art_exhibitions_db (пароль/пользователь/БД из общего .env)
 docker compose --env-file ../.env exec airflow-scheduler python -c \
   "import os, psycopg2; c=psycopg2.connect(host=os.environ['POSTGRES_HOST'], port=os.environ['POSTGRES_PORT'], user=os.environ['POSTGRES_USER'], password=os.environ['POSTGRES_PASSWORD'], dbname=os.environ['POSTGRES_DB']); c.close(); print('DB OK')"
+
+# состав DAG с учётом ENABLE_LLM из ../.env
+docker compose --env-file ../.env exec airflow-scheduler airflow tasks list art_exhibitions_pipeline
 ```
 
-Веб-интерфейс — `http://<VPS>:8080` (учётные данные из `_AIRFLOW_WWW_USER_*`). `airflow-init` выполняет миграции метабазы и создаёт пользователя; DAG `art_exhibitions_pipeline` создаётся на паузе — включите его в UI или командой `docker compose --env-file ../.env exec airflow-scheduler airflow dags unpause art_exhibitions_pipeline` и при необходимости запустите вручную `airflow dags trigger art_exhibitions_pipeline`. Логи задач пишутся в `airflow/logs/` (bind-mount в контейнеры).
+После старта Airflow проверьте ботов и healthcheck: `docker compose --profile bots ps`, `cd airflow && docker compose --env-file ../.env ps`, `bash scripts/healthcheck.sh`. Затем включите DAG (`airflow dags unpause art_exhibitions_pipeline`) и запустите проверочный прогон: `docker compose --env-file ../.env exec airflow-scheduler airflow dags trigger art_exhibitions_pipeline`. При `ENABLE_LLM=false` в логах DAG не должно быть задач `image_dates` и `llm_qwen`.
+
+Веб-интерфейс по умолчанию опубликован только на `127.0.0.1:8080` (`AIRFLOW_BIND` в `.env`), доступ — через SSH-туннель `ssh -L 8080:127.0.0.1:8080 user@host` и `http://127.0.0.1:8080` (учётные данные из `_AIRFLOW_WWW_USER_*`). Для прямого доступа по Tailscale/LAN задайте `AIRFLOW_BIND` (например, IP Tailscale-интерфейса или `0.0.0.0` в доверенной сети); наружу порт не открывайте. `airflow-init` выполняет миграции метабазы и создаёт пользователя; DAG `art_exhibitions_pipeline` создаётся на паузе — включите его в UI или командой `docker compose --env-file ../.env exec airflow-scheduler airflow dags unpause art_exhibitions_pipeline` и при необходимости запустите вручную `airflow dags trigger art_exhibitions_pipeline`. Логи задач пишутся в `airflow/logs/` (bind-mount в контейнеры).
 
 Образ Airflow ставит CPU-only PyTorch (`--index-url https://download.pytorch.org/whl/cpu`), без CUDA-пакетов (`nvidia`/`triton`), т.к. в контейнерах нет GPU; кэш HF-моделей вынесен в named volume `hf-cache` (`/home/airflow/.cache`) и переживает пересоздание контейнеров.
 
@@ -357,22 +429,28 @@ docker compose --env-file ../.env exec airflow-scheduler python -c \
   ssh -L 5432:127.0.0.1:5432 user@VPS_IP
   ```
 
-* **8080** (Airflow) — ограничьте фаерволом (ufw/security group) своим IP или ходите через туннель:
+* **8080** (Airflow) — по умолчанию привязан к `127.0.0.1` (`AIRFLOW_BIND=127.0.0.1`), наружу не открывать. Доступ через SSH-туннель:
 
   ```bash
   ssh -L 8080:127.0.0.1:8080 user@VPS_IP
   ```
 
+  В сети Tailscale/VPN можно задать в `.env` `AIRFLOW_BIND=100.x.y.z` (IP Tailscale-интерфейса) или `0.0.0.0`, закрыв порт фаерволом для всех, кроме VPN/LAN.
+
 * **11434** (Ollama) — только localhost/Docker-сеть, наружу не публиковать.
 
 ### 7. Бэкапы и восстановление
 
-Скрипты создают сжатый custom-format дамп (`pg_dump -Fc`) через `docker exec` в `backups/` и удаляют файлы старше `KEEP_DAYS` (по умолчанию 14 дней):
+Скрипты создают сжатый custom-format дамп (`pg_dump -Fc`) через `docker exec` в `backups/` (на хост, не в Docker volume) и удаляют файлы старше `KEEP_DAYS` (по умолчанию 14 дней):
 
 ```bash
 bash scripts/backup_db.sh          # Linux/VPS
 # .\scripts\backup_db.ps1         # Windows/PowerShell
 ```
+
+Для переноса на VPS есть отдельные скрипты экспорта/импорта:
+* `scripts/export_db.sh [output.dump]` / `scripts/export_db.ps1 [-OutFile ...]` — `pg_dump -Fc` в указанный файл (без аргумента — в `backups/` с меткой времени);
+* `scripts/import_db.sh <dump-file>` / `scripts/import_db.ps1 -DumpFile ...` — `pg_restore --clean --if-exists --no-owner` в контейнер `art_exhibitions_db` (с проверкой формата через `pg_restore --list`; `RESTORE_CLEAN=0` / `-NoClean` — без `--clean`).
 
 Пример cron на VPS (ежедневно в 04:17, лог в `backups/backup.log`):
 
@@ -387,14 +465,14 @@ crontab -e
 ```bash
 docker compose --profile bots stop vk_bot vk_recs_bot
 
-# скопируйте дамп внутрь контейнера БД (имя файла подставьте своё)
-docker cp backups/exhibitions_YYYYmmdd_HHMMSS.dump art_exhibitions_db:/tmp/restore.dump
+# восстановление через скрипт (проверяет формат, копирует дамп, делает pg_restore --clean --if-exists --no-owner)
+bash scripts/import_db.sh backups/exhibitions_YYYYmmdd_HHMMSS.dump
 
-# восстановление (пользователь/БД — ваши POSTGRES_USER/POSTGRES_DB; при необходимости добавьте -e PGPASSWORD=...)
-docker exec art_exhibitions_db \
-  pg_restore -U user -d exhibitions --clean --if-exists --no-owner /tmp/restore.dump
-
-docker exec art_exhibitions_db rm -f /tmp/restore.dump
+# или вручную:
+# docker cp backups/exhibitions_YYYYmmdd_HHMMSS.dump art_exhibitions_db:/tmp/restore.dump
+# docker exec art_exhibitions_db \
+#   pg_restore -U user -d exhibitions --clean --if-exists --no-owner /tmp/restore.dump
+# docker exec art_exhibitions_db rm -f /tmp/restore.dump
 bash scripts/healthcheck.sh
 ```
 
@@ -415,6 +493,69 @@ cd airflow && docker compose --env-file ../.env up -d --build
 ```
 
 Перед обновлением сделайте бэкап (`bash scripts/backup_db.sh`). При изменении схемы БД обновите `src/database/schema.sql` и примените изменения к живой БД (см. раздел про схему).
+
+---
+
+## 🖥️ Windows-ПК как сервер (без VPS)
+
+Проект можно держать на локальном Windows-ПК с Docker Desktop (WSL2): измеренное потребление — ~1.5–1.8 ГБ RAM idle (Postgres + Airflow metadata DB + webserver + scheduler) и пик ~2.5–3 ГБ при `generate_embeddings`/CLIP; с двумя VK-ботами в Docker и ОС — комфортно от 8 ГБ RAM, минимум 4 ГБ RAM + swap, 20+ ГБ свободного SSD. Для Ollama локально нужен GPU ~8–12 ГБ VRAM (для RTX 3060 Laptop 6 ГБ 7B-модели работают частично на CPU и медленно).
+
+### Сосуществование с другими сервисами (например, торговым ботом)
+
+* Не смешивайте Python-окружения: проект — в Docker (свой образ), сторонние боты — в своих `.venv`. Не запускайте их из одного venv.
+* Порты проекта по умолчанию локальные: Postgres — `127.0.0.1:5432` (`POSTGRES_BIND`), Airflow — `127.0.0.1:8080` (`AIRFLOW_BIND`). Перед запуском проверьте занятые порты: `Get-NetTCPConnection -State Listen | Sort-Object LocalPort` (Windows) или `ss -tlnp` (Linux). При конфликте поменяйте `POSTGRES_PORT`/`AIRFLOW_HTTP_PORT` в `.env`, не трогая чужой сервис.
+* Docker-имена проекта фиксированы и уникальны: `art_exhibitions_db`, `art_exhibitions_vk_bot`, `art_exhibitions_vk_recs_bot`, `airflow-*`, сеть `art-exhibitions-recsys_default`. Проверьте отсутствие пересечений: `docker ps -a`, `docker network ls`, `docker volume ls`.
+* Если сторонний сервис работает 24/7, закладывайте его RAM/CPU/диск к бюджету ПК; при нехватке RAM ограничьте WSL2 (`%APPDATA%\Docker\settings-store.json` или Docker Desktop → Resources).
+
+### Автозапуск
+
+* Контейнеры проекта уже имеют `restart: unless-stopped` (корневой `docker-compose.yml` и `airflow/docker-compose.yaml`). Боты запускаются профилем: `docker compose --profile bots up -d --build` — отдельный Task Scheduler для них не нужен.
+* Docker Desktop: Settings → General → **Start Docker Desktop when you sign in**. Проверьте, что `AutoStart` включён; при полностью автоматическом перезапуске без входа пользователя нужен авто-вход Windows (или запуск Docker Desktop задачей планировщика при входе). Без входа в систему Docker Desktop обычно не стартует.
+* Питание: отключите сон/гибернацию/закрытие крышки ноутбука (`powercfg /change standby-timeout-ac 0`, `powercfg /change hibernate-timeout-ac 0`, схема электропитания → действие при закрытии крышки — «Ничего не делать»).
+* Сторонний торговый бот, если он должен работать 24/7 и запускается вручную, добавьте отдельной задачей планировщика (не меняя его файлы), например:
+
+  ```powershell
+  # Запуск от имени пользователя при входе в систему (пути/интерпретатор подставьте свои)
+  schtasks /Create /TN "RenkoTradingBot" /SC ONLOGON /RL LIMITED `
+    /TR "\"C:\Users\lvdmv\PycharmProjects\renko_model\.venv\Scripts\python.exe\" -m v4.py"
+  # Рабочую папку задайте в GUI Task Scheduler (Action → Start in) или через XML/Import-ScheduledTask.
+  ```
+
+### Удалённый доступ: Tailscale (рекомендуется)
+
+Публичный IP за NAT роутера (локальный адрес `192.168.x.x`) не подходит для проброса портов; Tailscale даёт приватный IP `100.x.y.z` и работает за NAT без настройки роутера.
+
+1. Установите Tailscale на ПК и на клиентские устройства (Windows: `winget install Tailscale.Tailscale` или установщик с tailscale.com), войдите в один и тот же аккаунт.
+2. На ПК узнайте адрес: `tailscale ip -4` (обычно `100.x.y.z`).
+3. Поставьте OpenSSH Server (Параметры → Дополнительные компоненты → OpenSSH Server, служба `sshd`, автозапуск) и подключайтесь только по ключу:
+   `ssh -L 8080:127.0.0.1:8080 user@100.x.y.z` (или включите Tailscale SSH).
+4. Airflow: оставьте `AIRFLOW_BIND=127.0.0.1` и ходите через туннель; либо задайте `AIRFLOW_BIND=100.x.y.z`/`0.0.0.0` и ограничьте порт фаерволом только для Tailscale/LAN. Postgres и Ollama наружу не публиковать.
+5. В Tailscale ACL ограничьте доступ только нужными устройствами/пользователями; Windows Firewall оставьте включённым.
+
+Альтернативы:
+* **Cloudflare Tunnel** — удобно для HTTP-веб-интерфейса без клиента на телефоне/другом ПК, но трафик идёт через Cloudflare, нужен домен/токен; для SSH и Postgres сложнее и избыточно.
+* **WireGuard** — self-hosted VPN, максимальный контроль и производительность, но нужно поднимать сервер/конфиги и пробрасывать UDP-порт (за NAT сложнее). Tailscale — проще всего для ПК за NAT.
+
+### Бэкапы на ПК
+
+Скрипты `scripts/backup_db.ps1`/`backup_db.sh` делают `pg_dump -Fc` через `docker exec` в обычную папку на хосте (не в Docker volume) с ротацией `KEEP_DAYS` (по умолчанию 14 дней). Задайте `BACKUP_DIR` на отдельную папку/OneDrive/внешний диск (на ПК с одним диском — обязательно копия вне ПК, например OneDrive или Yandex Object Storage):
+
+```powershell
+# Разовый бэкап в папку OneDrive
+$env:BACKUP_DIR = "$env:USERPROFILE\OneDrive\Backups\exhibitions"
+.\scripts\backup_db.ps1
+
+# Ежедневная задача в 04:17 (переменная BACKUP_DIR — системная или в команде)
+schtasks /Create /TN "ArtExhibitionsBackup" /SC DAILY /ST 04:17 /RL LIMITED `
+  /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\lvdmv\PycharmProjects\art-exhibitions-recsys\scripts\backup_db.ps1"
+```
+
+Для выгрузки в Yandex Object Storage (S3-совместимый, стоит копейки) можно после бэкапа использовать `aws s3 cp` (AWS CLI) или `mc` с ключами в переменных окружения и отдельным бакетом; гранты Яндекса не покрывают Object Storage. Восстановление — `pg_restore` по инструкции выше (остановите ботов на время восстановления).
+
+### Проверка
+
+* `.\scripts\healthcheck.ps1` (Windows) или `bash scripts/healthcheck.sh` (Linux) — контейнеры, `pg_isready`, `SELECT 1`, боты, Airflow `/health`.
+* Логи: `docker compose logs -f db`, `docker compose --profile bots logs -f vk_bot vk_recs_bot`, `cd airflow && docker compose --env-file ../.env logs -f airflow-scheduler airflow-webserver`.
 
 ---
 
