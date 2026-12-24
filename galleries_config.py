@@ -96,6 +96,58 @@ GALLERIES = [
         "stop_on_past": True,
         "max_pages": 1,
     },
+    {
+        "name": "borey",
+        "display_name": "Галерея Борей",
+        "base_url": "https://borey.ru",
+        "exhibitions_path": "/events/",
+        "city": "Санкт-Петербург",
+        "address": "Литейный пр., 58",
+        "vk_domain": "boreyartcentr",
+        "card_selector": "div.item-blog",
+        "title_selector": "h2",
+        "date_selector": ".entry-meta time",
+        "description_selector": "p",
+        "image_selector": "img",
+        "pagination_selector": "a.next",
+        "infer_missing_years": True,
+        "skip_past": True,
+        "stop_on_past": True,
+        "max_pages": 1,
+    },
+    {
+        "name": "transit",
+        "display_name": "Транзитная Зона",
+        "base_url": "https://transit.artmolodost.ru",
+        "exhibitions_path": "/archive.html",
+        "city": "Санкт-Петербург",
+        "address": "Зеленогорск, Приморское шоссе, 516В",
+        "card_selector": "a.archive-link",
+        "title_selector": None,
+        "follow_detail": True,
+        "detail_date_selector": ".event-main__description",
+        "detail_description_selector": ".event-main__description",
+        "detail_image_selector": "img.event-main__poster",
+        "infer_missing_years": True,
+        "skip_past": True,
+        "stop_on_past": True,
+        "max_pages": 1,
+    },
+    {
+        "name": "podprostranstvo",
+        "display_name": "Подпространство",
+        "base_url": "https://podprostranstvo.tilda.ws",
+        "exhibitions_path": "/",
+        "city": "Санкт-Петербург",
+        "address": "наб. реки Фонтанки, 32/1",
+        "card_selector": "div.t-rec[data-record-type='267']",
+        "title_selector": ".t232__title",
+        "description_selector": ".t232__text",
+        "source_id_attr": "id",
+        "image_next_selector": ".t-bgimg",
+        "image_next_attr": "data-original",
+        "max_pages": 1,
+    },
 ]
 
 # Названия сайтов-источников для показа в выдаче (source -> название)
@@ -173,16 +225,14 @@ VK_GROUPS = [
     {"domain": "manegepetersburg", "display_name": "Манеж"},
     {"domain": "akhmatova.museum", "display_name": "Музей Анны Ахматовой"},
     {"domain": "vacges2", "display_name": "ГЭС-2"},
-
-    # https://borey.ru/events/
-    # https://transit.artmolodost.ru/archive.html - сложно, нужно заходить в нутрь
-    # https://podprostranstvo.tilda.ws/#vbondarenko
-    # brodsky.online-Полторы комнаты
-    # benua1890-Бенуа 1890
-    # imago_exhibition-IMAGO
-    # nota_lib-НОТА
-    # art_os_spb-ОСЬ
+    {"domain": "brodsky.online", "display_name": "Полторы комнаты"},
+    {"domain": "benua1890", "display_name": "Бенуа 1890"},
+    {"domain": "imago_exhibition", "display_name": "IMAGO"},
+    {"domain": "nota_lib", "display_name": "НОТА"},
+    {"domain": "art_os_spb", "display_name": "ОСЬ"},
 ]
+
+# https://artout.art/headfoot
 
 # Названия VK-сообществ (domain из source_id -> название галереи).
 # Для неизвестных доменов serving покажет сам domain.

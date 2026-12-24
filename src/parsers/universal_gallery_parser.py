@@ -18,13 +18,28 @@ HEADERS = {
 _DATE_TOKEN_RE = re.compile(
     r"(?<!\d)(?:\d{1,2}\.\d{1,2}\.\d{2,4}|\d{4}-\d{2}-\d{2})(?!\d)"
 )
-_RU_DATE_RE = re.compile(
-    r"(?<!\d)(\d{1,2})\s+("
+_RU_MONTH_PATTERN = (
     r"января|январь|февраля|февраль|марта|март|апреля|апрель|"
     r"мая|май|июня|июнь|июля|июль|августа|август|"
     r"сентября|сентябрь|октября|октябрь|ноября|ноябрь|"
     r"декабря|декабрь"
-    r")(?:\s+(\d{4}))?"
+)
+_RU_DATE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s+("
+    + _RU_MONTH_PATTERN
+    + r")(?:\s+(\d{4}))?"
+)
+_RU_SAME_MONTH_RANGE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s*[-–—]\s*(\d{1,2})\s+("
+    + _RU_MONTH_PATTERN
+    + r")(?:\s+(\d{4}))?"
+)
+_RU_CROSS_MONTH_RANGE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s+("
+    + _RU_MONTH_PATTERN
+    + r")\s*[-–—]\s*(\d{1,2})\s+("
+    + _RU_MONTH_PATTERN
+    + r")(?:\s+(\d{4}))?"
 )
 _RU_MONTHS = {
     "января": 1,
@@ -150,6 +165,32 @@ def parse_date_range(
     if not value:
         return None, None
 
+    lower_value = value.lower()
+    same_month = _RU_SAME_MONTH_RANGE_RE.search(lower_value)
+    if same_month:
+        day1 = int(same_month.group(1))
+        day2 = int(same_month.group(2))
+        month = _RU_MONTHS[same_month.group(3)]
+        year = int(same_month.group(4)) if same_month.group(4) else None
+        return _resolve_ru_date_range(
+            [(day1, month, year), (day2, month, year)],
+            infer_missing_years,
+            previous_start,
+        )
+
+    cross_month = _RU_CROSS_MONTH_RANGE_RE.search(lower_value)
+    if cross_month:
+        day1 = int(cross_month.group(1))
+        month1 = _RU_MONTHS[cross_month.group(2)]
+        day2 = int(cross_month.group(3))
+        month2 = _RU_MONTHS[cross_month.group(4)]
+        year = int(cross_month.group(5)) if cross_month.group(5) else None
+        return _resolve_ru_date_range(
+            [(day1, month1, year), (day2, month2, year)],
+            infer_missing_years,
+            previous_start,
+        )
+
     ru_tokens = _parse_ru_date_tokens(value)
     if ru_tokens:
         return _resolve_ru_date_range(
@@ -187,12 +228,17 @@ def parse_gallery(gallery_config):
     image_previous_attr = gallery_config.get(
         "image_previous_attr", "data-content-cover-bg"
     )
+    image_next_selector = gallery_config.get("image_next_selector")
+    image_next_attr = gallery_config.get("image_next_attr", "data-original")
     source_id_attr = gallery_config.get("source_id_attr")
     single_event = bool(gallery_config.get("single_event"))
     verify_ssl = gallery_config.get("verify_ssl", True)
     follow_detail = bool(gallery_config.get("follow_detail"))
     detail_date_selector = gallery_config.get("detail_date_selector")
-    detail_description_selector = gallery_config.get("detail_description_selector")
+    detail_description_selector = gallery_config.get(
+        "detail_description_selector"
+    )
+    detail_image_selector = gallery_config.get("detail_image_selector")
     skip_past = bool(gallery_config.get("skip_past"))
     stop_on_past = bool(gallery_config.get("stop_on_past"))
     infer_missing_years = bool(gallery_config.get("infer_missing_years"))
@@ -328,6 +374,17 @@ def parse_gallery(gallery_config):
                             if val:
                                 image_url = urljoin(page_base, val)
 
+                if not image_url and image_next_selector:
+                    for next_sibling in card.find_next_siblings(limit=5):
+                        next_img = next_sibling.select_one(
+                            image_next_selector
+                        )
+                        if next_img:
+                            val = next_img.get(image_next_attr)
+                            if val:
+                                image_url = urljoin(page_base, val)
+                                break
+
                 # Даты и описание берём из карточки, если заданы селекторы
                 date_text = ""
                 start_date, end_date = None, None
@@ -382,6 +439,17 @@ def parse_gallery(gallery_config):
                             if start_date is not None:
                                 last_start_date = start_date
 
+                    if detail_image_selector:
+                        detail_img = detail_soup.select_one(
+                            detail_image_selector
+                        )
+                        if detail_img:
+                            for attr in ("src", "data-src", "data-original"):
+                                val = detail_img.get(attr)
+                                if val and not val.startswith("data:image"):
+                                    image_url = urljoin(link, val)
+                                    break
+
                     if detail_description_selector:
                         detail_description = _node_text(
                             detail_soup.select_one(
@@ -391,14 +459,14 @@ def parse_gallery(gallery_config):
                         if detail_description:
                             description = detail_description
 
-                    if skip_past:
-                        actual_until = end_date or start_date
-                        if actual_until is None:
-                            continue
-                        if actual_until < today_start:
-                            if stop_on_past:
-                                break
-                            continue
+                if skip_past:
+                    actual_until = end_date or start_date
+                    if actual_until is None:
+                        continue
+                    if actual_until < today_start:
+                        if stop_on_past:
+                            break
+                        continue
 
                 raw_parts = [title]
                 if description:

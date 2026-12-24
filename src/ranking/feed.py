@@ -37,6 +37,11 @@ from src.ranking.serving import (
 # Личные лайки 1602713 в глобальные предпочтения не попадают.
 EXPERT_USER_ID = 313006830
 
+# Канал, действия из которого формируют личный профиль пользователя.
+# Разметка из vk_recs_bot — рабочая, а не вкусовая, поэтому в профиль
+# content-based выдачи не попадает (но остаётся в user_interactions).
+PROFILE_SOURCE = "vk_bot"
+
 DEFAULT_CITY = "Санкт-Петербург"
 
 # Актуальный пул для выдачи: событие ещё не закончилось (end_date >= сегодня,
@@ -340,8 +345,9 @@ def _load_positive_profile(user_id: int):
     """Взвешенные средние text/image-векторы по click/like пользователя.
 
     like весит LIKE_WEIGHT, click — CLICK_WEIGHT; шумные click по пустым
-    карточкам отбрасываются. Возвращает
-    (has_positive, text_profile, image_profile, profile_tags).
+    карточкам отбрасываются. В профиль попадают только действия из
+    PROFILE_SOURCE (vk_bot); разметка из vk_recs_bot — рабочая, а не вкусовая.
+    Возвращает (has_positive, text_profile, image_profile, profile_tags).
     """
     with engine.connect() as conn:
         rows = conn.execute(
@@ -354,8 +360,9 @@ def _load_positive_profile(user_id: int):
                 JOIN events e ON e.id = ui.event_id
                 WHERE ui.user_id = :user_id
                   AND ui.action IN ('click', 'like')
+                  AND ui.source = :profile_source
             """),
-            {"user_id": int(user_id)},
+            {"user_id": int(user_id), "profile_source": PROFILE_SOURCE},
         ).mappings().all()
 
     text_acc = None
