@@ -492,39 +492,39 @@ def _card_keyboard(event_id: int) -> str:
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
         Callback(
-            "Читать анонс",
+            "🔗 Анонс",
             payload={"action": "click", "event_id": event_id},
         ),
         color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
         Callback(
-            "❤️ Нравится",
+            "❤️",
             payload={"action": "like", "event_id": event_id},
         ),
         color=KeyboardButtonColor.POSITIVE,
     )
     keyboard.add(
         Callback(
-            "Пропустить",
+            "👎",
             payload={"action": "skip", "event_id": event_id},
         ),
         color=KeyboardButtonColor.NEGATIVE,
     )
     keyboard.row()
     keyboard.add(
-        Callback("Следующая", payload={"action": "next"}),
+        Callback("➡️ Далее", payload={"action": "next"}),
         color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
         Callback(
-            "🔍 Почему?",
+            "🔍 Почему",
             payload={"action": "why", "event_id": event_id},
         ),
         color=KeyboardButtonColor.SECONDARY,
     )
     keyboard.add(
-        Callback("🔄 Обновить", payload={"action": "refresh"}),
+        Callback("🔄", payload={"action": "refresh"}),
         color=KeyboardButtonColor.SECONDARY,
     )
     return keyboard.get_json()
@@ -882,7 +882,7 @@ async def like_handler(message: Message):
     if _is_duplicate_action(message, "like", payload):
         return
     await _handle_like(message, payload)
-    await _send_to(_peer_id_of(message), "❤️ Сохранено")
+    await _send_to(_peer_id_of(message), "❤️")
 
 
 @bot.on.message(payload_contains={"action": "skip"})
@@ -893,7 +893,7 @@ async def skip_handler(message: Message):
     if _is_duplicate_action(message, "skip", payload):
         return
     await _handle_skip(message, payload)
-    await _send_to(_peer_id_of(message), "👎 Пропущено")
+    await _send_to(_peer_id_of(message), "👎")
 
 
 @bot.on.message(payload_contains={"action": "click"})
@@ -926,12 +926,12 @@ async def message_event_handler(event: MessageEvent):
         return
 
     if action == "like":
-        await _ack_event(event, "❤️ Сохранено")
+        await _ack_event(event, "❤️")
         await _handle_like(event, payload)
         return
 
     if action == "skip":
-        await _ack_event(event, "👎 Пропущено")
+        await _ack_event(event, "👎")
         await _handle_skip(event, payload)
         return
 

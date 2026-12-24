@@ -21,6 +21,7 @@ from vkbottle import (
     Keyboard,
     KeyboardButtonColor,
     PhotoMessageUploader,
+    Text,
 )
 from sqlalchemy import text
 
@@ -655,7 +656,7 @@ async def like_button_handler(message: Message):
         await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("👍 Сохранено", random_id=_rand_id())
+    await message.answer("❤️", random_id=_rand_id())
 
 
 @bot.on.message(payload={"action": "skip"})
@@ -685,7 +686,7 @@ async def skip_button_handler(message: Message):
         await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
         return
 
-    await message.answer("👎 Пропущено", random_id=_rand_id())
+    await message.answer("👎", random_id=_rand_id())
 
 
 @bot.on.message(payload={"action": "next"})
@@ -722,10 +723,10 @@ async def message_event_handler(event: MessageEvent):
             await _ack_event(event, "Это уже не актуально 🙂")
             return
         if action == "like":
-            await _ack_event(event, "👍 Сохранено")
+            await _ack_event(event, "❤️")
             await _mark_event(event_id, "liked", user_id)
         else:
-            await _ack_event(event, "👎 Пропущено")
+            await _ack_event(event, "👎")
             await _mark_event(event_id, "skipped", user_id)
         return
 
@@ -775,7 +776,7 @@ async def fallback_text_handler(message: Message):
         if not changed:
             await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("👍 Сохранено", random_id=_rand_id())
+        await message.answer("❤️", random_id=_rand_id())
         return
 
     if "скип" in text_lower:
@@ -783,7 +784,7 @@ async def fallback_text_handler(message: Message):
         if not changed:
             await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
             return
-        await message.answer("👎 Пропущено", random_id=_rand_id())
+        await message.answer("👎", random_id=_rand_id())
         return
 
     if "следующая" in text_lower:
