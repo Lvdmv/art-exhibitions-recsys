@@ -1,18 +1,77 @@
-version: '3.8'
-
 services:
   db:
     image: pgvector/pgvector:pg15
     container_name: art_exhibitions_db
-    restart: always
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: user
-      POSTGRES_PASSWORD: password
-      POSTGRES_DB: exhibitions
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-exhibitions}
+    # По умолчанию порт доступен только на localhost хоста (на VPS — через SSH-туннель).
     ports:
-      - "5432:5432"
+      - "${POSTGRES_BIND:-127.0.0.1}:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    logging: &default-logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # Боты запускаются профилем: docker compose --profile bots up -d --build
+  vk_bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bots
+    container_name: art_exhibitions_vk_bot
+    profiles: ["bots"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-exhibitions}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      VK_ACCESS_TOKEN: ${VK_ACCESS_TOKEN:-}
+      VK_GROUP_TOKEN: ${VK_GROUP_TOKEN:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "src.bot.vk_bot"]
+    logging: *default-logging
+
+  vk_recs_bot:
+    build:
+      context: .
+      dockerfile: Dockerfile.bots
+    container_name: art_exhibitions_vk_recs_bot
+    profiles: ["bots"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-password}
+      POSTGRES_DB: ${POSTGRES_DB:-exhibitions}
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+      VK_ACCESS_TOKEN: ${VK_ACCESS_TOKEN:-}
+      VK_RECS_GROUP_TOKEN: ${VK_RECS_GROUP_TOKEN:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["python", "-m", "src.bot.vk_recs_bot"]
+    logging: *default-logging
 
 volumes:
   postgres_data:
+
+networks:
+  default:
+    # Фиксированное имя, чтобы сеть не зависела от имени каталога репозитория
+    # и совпадала с external-сетью в airflow/docker-compose.yaml.
+    name: art-exhibitions-recsys_default

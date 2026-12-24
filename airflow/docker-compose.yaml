@@ -1,8 +1,8 @@
-version: '3.8'
-
 x-airflow-common:
   &airflow-common
   build: .
+  env_file:
+    - ../.env
   environment:
     &airflow-common-env
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
@@ -13,18 +13,30 @@ x-airflow-common:
     AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
     AIRFLOW__API__AUTH_BACKENDS: 'airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session'
     PIP_USER: 'true'
-    POSTGRES_HOST: host.docker.internal
-    OLLAMA_HOST: http://host.docker.internal:11434
+    AIRFLOW_UID: ${AIRFLOW_UID:-50000}
+    AIRFLOW_GID: ${AIRFLOW_GID:-0}
+    # Приложение ходит в art_exhibitions_db по общей docker-сети (см. networks ниже).
+    POSTGRES_HOST: art_exhibitions_db
+    POSTGRES_PORT: '5432'
+    OLLAMA_HOST: ${OLLAMA_HOST:-http://host.docker.internal:11434}
   volumes:
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
     - ./plugins:/opt/airflow/plugins
     - ..:/opt/airflow/project
-  user: "50000:0"
+    - hf-cache:/home/airflow/.cache
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  user: "${AIRFLOW_UID:-50000}:${AIRFLOW_GID:-0}"
   depends_on:
     &airflow-common-depends-on
     postgres:
       condition: service_healthy
+  logging: &airflow-default-logging
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
 
 services:
   postgres:
@@ -40,20 +52,21 @@ services:
       interval: 10s
       retries: 5
       start_period: 5s
-    restart: always
+    restart: unless-stopped
+    logging: *airflow-default-logging
 
   airflow-webserver:
     <<: *airflow-common
     command: webserver
     ports:
-      - "8080:8080"
+      - "${AIRFLOW_HTTP_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
       interval: 30s
       timeout: 10s
       retries: 5
       start_period: 30s
-    restart: always
+    restart: unless-stopped
     depends_on:
       <<: *airflow-common-depends-on
       airflow-init:
@@ -68,7 +81,7 @@ services:
       timeout: 10s
       retries: 5
       start_period: 30s
-    restart: always
+    restart: unless-stopped
     depends_on:
       <<: *airflow-common-depends-on
       airflow-init:
@@ -81,7 +94,7 @@ services:
       - -c
       - |
         mkdir -p /sources/logs /sources/dags /sources/plugins
-        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins}
+        chown -R "$${AIRFLOW_UID}:$${AIRFLOW_GID}" /sources/{logs,dags,plugins}
         exec /entrypoint airflow version
     environment:
       <<: *airflow-common-env
@@ -92,11 +105,13 @@ services:
     user: "0:0"
     volumes:
       - .:/sources
+    logging: *airflow-default-logging
 
 volumes:
   postgres-db-volume:
+  hf-cache:
 
 networks:
   default:
-    external:
-      name: art-exhibitions-recsys_default
+    name: art-exhibitions-recsys_default
+    external: true

@@ -44,6 +44,10 @@ ranker_model.pkl
 # Локальные заметки (не для публичного репозитория)
 AGENTS.md
 
+# Бэкапы БД (создаются scripts/backup_db.*)
+backups/
+*.dump
+
 # Системный мусор
 .DS_Store
 Thumbs.db

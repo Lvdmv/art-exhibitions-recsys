@@ -115,19 +115,27 @@ pip install -r requirements.txt
 
 ```env
 POSTGRES_USER=user
-POSTGRES_PASSWORD=password
+POSTGRES_PASSWORD=change_me_strong_password
 POSTGRES_DB=exhibitions
 POSTGRES_HOST=localhost
 POSTGRES_PORT=5432
+POSTGRES_BIND=127.0.0.1
 
 VK_ACCESS_TOKEN=токен_для_парсинга
 VK_GROUP_TOKEN=токен_сообщества_бота_выдачи
 VK_RECS_GROUP_TOKEN=токен_сообщества_бота_разметки
 
+# OLLAMA_HOST=http://host.docker.internal:11434   # для контейнеров Airflow
+
 AIRFLOW_UID=50000
+AIRFLOW_GID=0
+AIRFLOW_SECRET_KEY=change_me_random_secret
+_AIRFLOW_WWW_USER_USERNAME=airflow
+_AIRFLOW_WWW_USER_PASSWORD=change_me_airflow_password
+AIRFLOW_HTTP_PORT=8080
 ```
 
-Логин/пароль/БД в `docker-compose.yml` заданы жёстко (`user/password/exhibitions`) — значения в `.env` должны с ними совпадать.
+`docker-compose.yml` подставляет `POSTGRES_USER/PASSWORD/DB` из `.env` (фолбэки — `user/password/exhibitions`). Если том `postgres_data` уже создан, смена `POSTGRES_PASSWORD` в `.env` пароль в БД не изменит. `POSTGRES_BIND=127.0.0.1` публикует порт Postgres только на localhost. Полный список переменных с комментариями — в `.env.example`.
 
 ### 3. База данных и модели
 
@@ -157,7 +165,7 @@ python -m src.bot.vk_recs_bot
 
 Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса не могут одновременно использовать один токен в long-poll. Повторный запуск бота с тем же токеном блокируется loopback-портом.
 
-Бот выдачи присылает по одной карточке за сообщение (с афишей, если есть `image_url`) и кнопками «Читать анонс» (`click` + короткий ответ со ссылкой), «❤️ Нравится» (`like`), «Пропустить» (`skip`), «🔍 Почему?» (объяснение показа), «Следующая» и «🔄 Обновить». Новая карточка приходит только по явному нажатию «Следующая» (сессионные `exclude_ids`, без повторов) или «🔄 Обновить» (сброс очереди и пересчёт выдачи); like/skip только пишутся в `user_interactions` с `source='vk_bot'` и показывают snackbar, а click сохраняет контекст `meta` (`has_image`/`has_summary`/`summary_len`). При показе, like, skip и click в `meta` также пишутся причины/метрики ранжирования (`mode`, `score`, `similarity`, `city`, `city_match`, `days_left`, `days_to_start`, `start_date`, `end_date`, `expert_likes`, `tags`, `matched_tags`). «🔍 Почему?» показывает числовые причины: сходство с профилем (cosine) или популярность/дату для cold-start, город, сколько дней осталось до окончания, лайки эксперта и совпадение тегов с профилем. Выдача (`src/ranking/feed.py::get_feed`) работает по актуальному пулу СПб: при отсутствии click/like — cold-start по лайкам эксперта и дате начала, иначе — content-based по среднему текстовому и CLIP-профилю пользователя (`like` весит 4, `click` — 1; шумные click по карточкам без афиши и короткого описания не учитываются). Фото: attachment кэшируется в `events.vk_photo_attachment` после первой успешной загрузки и дальше отправляется сразу без скачивания; на скачивание+загрузку карточка ждёт не больше 2.5 с, иначе уходит без фото, а загрузка догружается в фоне и заполняет кэш. Синхронные вызовы БД/NumPy в async-хендлерах выполняются через `asyncio.to_thread`. Предпросмотр: `python -m src.bot.vk_bot --preview [USER_ID]`.
+Бот выдачи присылает по одной карточке за сообщение (с афишей, если есть `image_url`) и кнопками «Читать анонс» (`click` + короткий ответ со ссылкой), «❤️ Нравится» (`like`), «Пропустить» (`skip`), «🔍 Почему?» (объяснение показа), «Следующая» и «🔄 Обновить». Новая карточка приходит только по явному нажатию «Следующая» (сессионные `exclude_ids`, без повторов) или «🔄 Обновить» (сброс очереди и пересчёт выдачи); like/skip только пишутся в `user_interactions` с `source='vk_bot'` и показывают snackbar, а click сохраняет контекст `meta` (`has_image`/`has_summary`/`summary_len`). При показе, like, skip и click в `meta` также пишутся причины/метрики ранжирования (`mode`, `score`, `similarity`, `city`, `city_match`, `days_left`, `days_to_start`, `start_date`, `end_date`, `expert_likes`, `tags`, `matched_tags`). «🔍 Почему?» показывает числовые причины: сходство с профилем (cosine) или популярность/дату для cold-start, город, сколько дней осталось до окончания, лайки эксперта и совпадение тегов с профилем. Выдача (`src/ranking/feed.py::get_feed`) работает по актуальному пулу СПб: при отсутствии click/like — cold-start по лайкам эксперта и дате начала, иначе — content-based по среднему текстовому и CLIP-профилю пользователя (`like` весит 4, `click` — 1; шумные click по карточкам без афиши и короткого описания не учитываются; в профиль попадают только действия из `source='vk_bot'`, рабочая разметка `vk_recs_bot` в персональный профиль не входит). Фото: attachment кэшируется в `events.vk_photo_attachment` после первой успешной загрузки и дальше отправляется сразу без скачивания; на скачивание+загрузку карточка ждёт не больше 2.5 с, иначе уходит без фото, а загрузка догружается в фоне и заполняет кэш. Синхронные вызовы БД/NumPy в async-хендлерах выполняются через `asyncio.to_thread`. Предпросмотр: `python -m src.bot.vk_bot --preview [USER_ID]`.
 
 Очередь разметки берёт только LLM-обогащённые записи (`embedding IS NOT NULL`), применяет фильтры качества выдачи (`_is_llm_garbage`, `_is_dated_vk_post`), исключает дубли уже размеченных событий и схлопывает одноимённые/ссылающиеся на одну выставку посты. Как и в боте выдачи, attachment фото кэшируется в БД (`events.vk_recs_photo_attachment`, отдельно из-за другого токена/сообщества): повторный показ отправляет фото сразу, а на скачивание+загрузку карточка ждёт не больше 1.5 с, иначе уходит без фото с фоновой догрузкой; синхронные вызовы БД/NumPy вынесены в `asyncio.to_thread`.
 
@@ -231,7 +239,182 @@ python -m src.feedback --migrate-expert <VK_USER_ID>
 
 ## 🗓 Airflow
 
-Отдельный стек в `airflow/` (`docker compose` внутри папки; веб-сервер :8080). DAG `art_exhibitions_pipeline` запускается ежедневно в 03:00 и повторяет шаги `pipeline.py`, включая `image_dates` и `generate_image_embeddings`. Контейнеры используют внешнюю сеть `art-exhibitions-recsys_default` корневого compose-проекта и монтируют репозиторий в `/opt/airflow/project`.
+Отдельный стек в `airflow/` (веб-сервер `:8080`). DAG `art_exhibitions_pipeline` запускается ежедневно в 03:00 и повторяет шаги `pipeline.py`, включая `image_dates` и `generate_image_embeddings`. Контейнеры используют внешнюю сеть `art-exhibitions-recsys_default` корневого compose-проекта (имя зафиксировано в `docker-compose.yml`) и монтируют репозиторий в `/opt/airflow/project`. Приложение в контейнерах ходит в БД по хосту `art_exhibitions_db` (DNS Docker), а к Ollama на хосте — через `host.docker.internal:11434` (`extra_hosts: host-gateway`).
+
+Корневой `.env` подключается к контейнерам через `env_file: ../.env`; для подстановки переменных compose (`AIRFLOW_UID`, `AIRFLOW_SECRET_KEY`, `_AIRFLOW_WWW_USER_*`, `OLLAMA_HOST`) запускайте стек с `--env-file`:
+
+```bash
+cd airflow
+docker compose --env-file ../.env up -d --build
+```
+
+---
+
+## 🚀 Deploy на VPS
+
+Порядок для чистого Linux-сервера (Ubuntu 22.04/24.04) с Docker Engine и плагином `docker compose`. Сам VPS и домены здесь не настраиваются — только шаги деплоя проекта.
+
+### 1. Требования и клонирование
+
+* 2+ vCPU, 4+ ГБ RAM (Airflow + CLIP/torch требуют памяти), 20+ ГБ диска; для локальной Ollama с Qwen 2.5 7B и `qwen2.5vl:7b` — GPU от 8–12 ГБ VRAM.
+* Установите Docker Engine, `docker compose` и `git`.
+* Клонируйте репозиторий и перейдите в него:
+
+```bash
+git clone https://github.com/Lvdmv/art-exhibitions-recsys.git
+cd art-exhibitions-recsys
+```
+
+### 2. `.env`
+
+```bash
+cp .env.example .env
+chmod 600 .env
+nano .env
+```
+
+Обязательно заполните:
+
+* `POSTGRES_PASSWORD` — надёжный пароль **до первого** `docker compose up -d` (пользователь/БД создаются при инициализации тома);
+* `VK_ACCESS_TOKEN`, `VK_GROUP_TOKEN`, `VK_RECS_GROUP_TOKEN`;
+* `AIRFLOW_UID=$(id -u)` (и при необходимости `AIRFLOW_GID=$(id -g)`), `AIRFLOW_SECRET_KEY` (`openssl rand -hex 32`), `_AIRFLOW_WWW_USER_USERNAME` / `_AIRFLOW_WWW_USER_PASSWORD`;
+* при необходимости `OLLAMA_HOST` (см. п. 4).
+
+`.env`, `backups/` и логи не коммитятся (см. `.gitignore`).
+
+### 3. База данных, схема и боты
+
+```bash
+# Только PostgreSQL (pgvector/pg15), порт опубликован на 127.0.0.1:5432
+docker compose up -d
+docker compose ps
+
+# Собрать образ ботов и один раз создать/обновить схему БД
+docker compose --profile bots build
+docker compose --profile bots run --rm --no-deps vk_bot \
+  python -c "from src.database.db import init_db; init_db()"
+
+# Запустить оба VK-бота (24/7, restart: unless-stopped)
+docker compose --profile bots up -d --build
+```
+
+Сервисы ботов вынесены в профиль `bots`, поэтому обычный `docker compose up -d` поднимает только БД и не конфликтует с локально запущенными ботами. Контейнеры ботов ходят в БД по `POSTGRES_HOST=db` (переопределяется в compose).
+
+### 4. Ollama / LLM и vision
+
+Пайплайну нужны две модели (см. `config.py`):
+
+```bash
+ollama pull "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"
+ollama pull qwen2.5vl:7b
+```
+
+Варианты размещения:
+
+1. **Ollama на хосте VPS (GPU, рекомендуется).** Установите Ollama, чтобы контейнеры Airflow могли достучаться до неё через `host.docker.internal` (`host-gateway`), Ollama должна слушать не только `127.0.0.1`:
+
+   ```bash
+   sudo systemctl edit ollama
+   # [Service]
+   # Environment="OLLAMA_HOST=0.0.0.0:11434"
+   sudo systemctl daemon-reload && sudo systemctl restart ollama
+   ```
+
+   В `.env` оставьте `OLLAMA_HOST=http://host.docker.internal:11434` (значение по умолчанию в `airflow/docker-compose.yaml`). Порт `11434` наружу не открывайте: доступ нужен только с хоста/Docker-сети (фаервол / ufw).
+2. **Ollama в Docker с GPU.** Запустите контейнер `ollama/ollama` с `--gpus all` (нужен `nvidia-container-toolkit`), подключите его к сети `art-exhibitions-recsys_default` (`docker network connect art-exhibitions-recsys_default ollama`), опубликуйте порт только на `127.0.0.1` и задайте в `.env` `OLLAMA_HOST=http://ollama:11434`.
+3. **Без GPU / удалённый Ollama-совместимый endpoint.** На CPU модели 7B будут работать очень медленно. Можно направить `OLLAMA_HOST` на удалённый Ollama-сервер через приватную сеть/VPN/SSH-туннель (и задать `OLLAMA_API_KEY`, если endpoint требует ключ). Текущий код использует Python-клиент `ollama`, поэтому принимается Ollama-совместимый API; OpenAI-only API без правки кода не подойдёт.
+
+### 5. Airflow
+
+Сначала должен быть запущен корневой `docker compose` (он создаёт сеть и `art_exhibitions_db`). Затем:
+
+```bash
+cd airflow
+docker compose --env-file ../.env up -d --build
+docker compose --env-file ../.env ps
+```
+
+Проверка:
+
+```bash
+# webserver health endpoint
+curl -fsS http://127.0.0.1:8080/health
+
+# связность Airflow → art_exhibitions_db (пароль/пользователь/БД из общего .env)
+docker compose --env-file ../.env exec airflow-scheduler python -c \
+  "import os, psycopg2; c=psycopg2.connect(host=os.environ['POSTGRES_HOST'], port=os.environ['POSTGRES_PORT'], user=os.environ['POSTGRES_USER'], password=os.environ['POSTGRES_PASSWORD'], dbname=os.environ['POSTGRES_DB']); c.close(); print('DB OK')"
+```
+
+Веб-интерфейс — `http://<VPS>:8080` (учётные данные из `_AIRFLOW_WWW_USER_*`). `airflow-init` выполняет миграции метабазы и создаёт пользователя; DAG `art_exhibitions_pipeline` создаётся на паузе — включите его в UI или командой `docker compose --env-file ../.env exec airflow-scheduler airflow dags unpause art_exhibitions_pipeline` и при необходимости запустите вручную `airflow dags trigger art_exhibitions_pipeline`. Логи задач пишутся в `airflow/logs/` (bind-mount в контейнеры).
+
+Образ Airflow ставит CPU-only PyTorch (`--index-url https://download.pytorch.org/whl/cpu`), без CUDA-пакетов (`nvidia`/`triton`), т.к. в контейнерах нет GPU; кэш HF-моделей вынесен в named volume `hf-cache` (`/home/airflow/.cache`) и переживает пересоздание контейнеров.
+
+### 6. Порты и SSH-туннели
+
+* **5432** — наружу не открывать. В compose порт привязан к `127.0.0.1` (`POSTGRES_BIND`), с ноутбука доступ через туннель:
+
+  ```bash
+  ssh -L 5432:127.0.0.1:5432 user@VPS_IP
+  ```
+
+* **8080** (Airflow) — ограничьте фаерволом (ufw/security group) своим IP или ходите через туннель:
+
+  ```bash
+  ssh -L 8080:127.0.0.1:8080 user@VPS_IP
+  ```
+
+* **11434** (Ollama) — только localhost/Docker-сеть, наружу не публиковать.
+
+### 7. Бэкапы и восстановление
+
+Скрипты создают сжатый custom-format дамп (`pg_dump -Fc`) через `docker exec` в `backups/` и удаляют файлы старше `KEEP_DAYS` (по умолчанию 14 дней):
+
+```bash
+bash scripts/backup_db.sh          # Linux/VPS
+# .\scripts\backup_db.ps1         # Windows/PowerShell
+```
+
+Пример cron на VPS (ежедневно в 04:17, лог в `backups/backup.log`):
+
+```bash
+mkdir -p backups
+crontab -e
+# 17 4 * * * cd /opt/art-exhibitions-recsys && bash scripts/backup_db.sh >> backups/backup.log 2>&1
+```
+
+Бэкапы стоит периодически копировать за пределы VPS. Восстановление (остановите писателей — ботов и при необходимости планировщик Airflow):
+
+```bash
+docker compose --profile bots stop vk_bot vk_recs_bot
+
+# скопируйте дамп внутрь контейнера БД (имя файла подставьте своё)
+docker cp backups/exhibitions_YYYYmmdd_HHMMSS.dump art_exhibitions_db:/tmp/restore.dump
+
+# восстановление (пользователь/БД — ваши POSTGRES_USER/POSTGRES_DB; при необходимости добавьте -e PGPASSWORD=...)
+docker exec art_exhibitions_db \
+  pg_restore -U user -d exhibitions --clean --if-exists --no-owner /tmp/restore.dump
+
+docker exec art_exhibitions_db rm -f /tmp/restore.dump
+bash scripts/healthcheck.sh
+```
+
+Проверить результат можно, например: `docker exec art_exhibitions_db psql -U user -d exhibitions -c "SELECT count(*) FROM events;"`.
+
+### 8. Логи и healthcheck
+
+* Боты и БД: `docker compose logs -f db`, `docker compose logs -f vk_bot vk_recs_bot` (Docker json-file с ротацией 10 МБ × 5 файлов настроен в compose).
+* Airflow: `cd airflow && docker compose --env-file ../.env logs -f airflow-scheduler airflow-webserver`; логи задач — в `airflow/logs/`.
+* Проверка состояния: `bash scripts/healthcheck.sh` — проверяет контейнер БД, `pg_isready`, `SELECT 1`, запущенные боты (если профиль `bots` поднят) и Airflow `/health`/healthcheck'и (если стек Airflow запущен). Для Airflow также доступен HTTP-endpoint `http://127.0.0.1:8080/health`.
+
+### 9. Обновление
+
+```bash
+git pull
+docker compose --profile bots up -d --build
+cd airflow && docker compose --env-file ../.env up -d --build
+```
+
+Перед обновлением сделайте бэкап (`bash scripts/backup_db.sh`). При изменении схемы БД обновите `src/database/schema.sql` и примените изменения к живой БД (см. раздел про схему).
 
 ---
 
