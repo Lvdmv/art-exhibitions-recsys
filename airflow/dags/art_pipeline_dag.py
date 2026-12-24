@@ -1,6 +1,12 @@
+import os
 from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.bash import BashOperator
+
+# ENABLE_LLM=false (например, на VPS без GPU/Ollama) исключает из DAG
+# шаги image_dates (vision) и llm_qwen (LLM-обогащение).
+# По умолчанию (переменная не задана) LLM-шаги включены.
+ENABLE_LLM = os.getenv("ENABLE_LLM", "true").strip().lower() not in ("0", "false", "no", "off")
 
 # Аргументы по умолчанию
 default_args = {
@@ -41,17 +47,18 @@ with DAG(
         bash_command='cd /opt/airflow/project && python -m src.filter_events',
     )
 
-    # Задача 4: Метаданные и даты с афиш (vision-модель, только VK и актуальный пул)
-    image_dates = BashOperator(
-        task_id='image_dates',
-        bash_command='cd /opt/airflow/project && python -m src.image_dates --pool-only',
-    )
+    if ENABLE_LLM:
+        # Задача 4: Метаданные и даты с афиш (vision-модель, только VK и актуальный пул)
+        image_dates = BashOperator(
+            task_id='image_dates',
+            bash_command='cd /opt/airflow/project && python -m src.image_dates --pool-only',
+        )
 
-    # Задача 5: LLM-обогащение (Qwen получает проверенные данные с афиши)
-    llm_qwen = BashOperator(
-        task_id='llm_qwen',
-        bash_command='cd /opt/airflow/project && python -m src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"',
-    )
+        # Задача 5: LLM-обогащение (Qwen получает проверенные данные с афиши)
+        llm_qwen = BashOperator(
+            task_id='llm_qwen',
+            bash_command='cd /opt/airflow/project && python -m src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"',
+        )
 
     # Задача 6: Генерация эмбеддингов
     generate_embeddings = BashOperator(
@@ -66,12 +73,21 @@ with DAG(
     )
 
     # Определяем порядок выполнения
-    (
-        parse_galleries
-        >> parse_vk
-        >> filter_events
-        >> image_dates
-        >> llm_qwen
-        >> generate_embeddings
-        >> generate_image_embeddings
-    )
+    if ENABLE_LLM:
+        (
+            parse_galleries
+            >> parse_vk
+            >> filter_events
+            >> image_dates
+            >> llm_qwen
+            >> generate_embeddings
+            >> generate_image_embeddings
+        )
+    else:
+        (
+            parse_galleries
+            >> parse_vk
+            >> filter_events
+            >> generate_embeddings
+            >> generate_image_embeddings
+        )
