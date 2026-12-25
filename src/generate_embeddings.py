@@ -11,34 +11,80 @@ print(f"Загрузка модели: {EMBEDDING_MODEL_NAME}...")
 model = SentenceTransformer(EMBEDDING_MODEL_NAME)
 
 
+def ensure_embedding_source_column():
+    """Добавляет маркер источника эмбеддинга и заполняет его для старых строк.
+
+    embedding_source:
+      'llm' — текст собран с summary/category (обработанные LLM поля);
+      'raw' — fallback по title + description/raw_text, когда LLM-полей нет.
+    """
+    with engine.begin() as conn:
+        conn.execute(text(
+            "ALTER TABLE events ADD COLUMN IF NOT EXISTS embedding_source VARCHAR(16)"
+        ))
+        conn.execute(text("""
+            UPDATE events
+            SET embedding_source = CASE
+                WHEN summary IS NOT NULL OR category IS NOT NULL THEN 'llm'
+                ELSE 'raw'
+            END
+            WHERE embedding IS NOT NULL
+              AND embedding_source IS NULL
+        """))
+
+
 def build_embedding_text(row) -> str:
-    """Собирает текст для эмбеддинга из полей события."""
-    text_parts = [row["title"]]
+    """Собирает текст для эмбеддинга из полей события.
+
+    Если LLM уже дала summary/category — используем обработанные поля
+    (title + summary + category). Если LLM-полей нет — fallback на
+    title + description (или raw_text[:500]).
+    """
+    text_parts = [row["title"] or ""]
 
     if row["summary"]:
         text_parts.append(row["summary"])
     if row["category"]:
         text_parts.append(f"Категория: {row['category']}")
 
-    # Если summary нет, берем сырой текст (но обрезаем)
-    if not row["summary"] and row["raw_text"]:
-        text_parts.append(row["raw_text"][:500])
+    # Если summary нет, берем сырой текст (но обрезаем):
+    # description от парсера, иначе raw_text.
+    if not row["summary"]:
+        raw = (row["description"] or row["raw_text"] or "").strip()
+        if raw:
+            text_parts.append(raw[:500])
 
-    return " ".join(text_parts)
+    return " ".join(part for part in text_parts if part).strip()
+
+
+def embedding_source_for(row) -> str:
+    return "llm" if (row["summary"] or row["category"]) else "raw"
 
 
 def generate(batch_size: int = EMBEDDING_BATCH_SIZE):
-    # 1. Берем только те записи, где LLM нашла данные и эмбеддинг еще не посчитан
+    ensure_embedding_source_column()
+
+    # 1. Берем все события без эмбеддинга (включая без summary/category)
+    #    и события, у которых эмбеддинг был по raw, но появились LLM-поля.
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT id, title, summary, category, raw_text
+            SELECT id, title, description, summary, category, raw_text,
+                   embedding_source
             FROM events
-            WHERE (summary IS NOT NULL OR category IS NOT NULL)
-              AND embedding IS NULL
+            WHERE embedding IS NULL
+               OR (
+                   (summary IS NOT NULL OR category IS NOT NULL)
+                   AND embedding_source IS DISTINCT FROM 'llm'
+               )
         """)).mappings().all()
 
     total = len(rows)
-    print(f"Генерация эмбеддингов для {total} событий (батч по {batch_size})...")
+    raw_count = sum(1 for row in rows if embedding_source_for(row) == "raw")
+    llm_count = total - raw_count
+    print(
+        f"Генерация эмбеддингов для {total} событий "
+        f"(llm={llm_count}, raw={raw_count}, батч по {batch_size})..."
+    )
 
     saved = 0
     # 2. Обрабатываем батчами: один проход модели + одна транзакция на батч
@@ -50,14 +96,23 @@ def generate(batch_size: int = EMBEDDING_BATCH_SIZE):
         ).tolist()
 
         params = [
-            {"vec": vec, "id": row["id"]}
+            {
+                "vec": vec,
+                "id": row["id"],
+                "embedding_source": embedding_source_for(row),
+            }
             for row, vec in zip(chunk, vectors)
         ]
 
         # engine.begin() коммитит автоматически; при ошибке батч откатится
         with engine.begin() as conn:
             conn.execute(
-                text("UPDATE events SET embedding = CAST(:vec AS vector) WHERE id = :id"),
+                text("""
+                    UPDATE events
+                    SET embedding = CAST(:vec AS vector),
+                        embedding_source = :embedding_source
+                    WHERE id = :id
+                """),
                 params,
             )
 
