@@ -221,6 +221,9 @@ python -m src.generate_image_embeddings --retry-errors
 
 Текстовый `embedding` (`paraphrase-multilingual-MiniLM-L12-v2`, 384) и визуальный `image_embedding` (`openai/clip-vit-base-patch32`, 512) хранятся и используются раздельно. Ошибки скачивания/обработки картинок пишутся в `image_embedding_error` и не останавливают этап.
 
+* Текстовый эмбеддинг считается для всех событий: если есть `summary`/`category` — по `title + summary + category`, иначе fallback по `title + description/raw_text[:500]`. Колонка `embedding_source` (`llm` / `raw`) хранит, по какому тексту он построен.
+* `generate_embeddings` берёт строки с `embedding IS NULL` и строки с `embedding_source='raw'`, у которых появились `summary`/`category` (пересчёт после LLM-обогащения). Поэтому события без LLM-полей не выпадают из рекомендаций, а после обогащения эмбеддинг обновляется.
+
 ---
 
 ## 👥 Обратная связь пользователей
@@ -366,6 +369,19 @@ $env:OLLAMA_HOST="http://127.0.0.1:11434"; $env:ENABLE_LLM="true"
 ```
 
 После локального LLM/vision-обогащения эмбеддинги для новых записей догенерируются следующим запуском DAG на VPS (или вручную на ПК, если настроены модели CLIP/MiniLM). На VPS в `.env` при этом остаётся `ENABLE_LLM=false`.
+
+Удобный запуск этих шагов одной командой (сам поднимает SSH-туннель на `127.0.0.1:5433`, читает `POSTGRES_USER/PASSWORD/DB` из `.env` VPS, проверяет Ollama и модели, запускает `image_dates --pool-only` → `llm_enricher` → опционально `generate_embeddings`, пишет лог в `logs/llm_local_*.log` и показывает очередь до/после):
+
+```powershell
+$env:VPS_SSH_TARGET = "ubuntu@<VPS_IP>"   # или передавайте -SshTarget
+.\scripts\llm_local.ps1                  # image_dates + llm_enricher
+.\scripts\llm_local.ps1 -WithEmbeddings  # плюс пересчёт эмбеддингов после LLM
+.\scripts\llm_local.ps1 -CheckOnly       # только проверить туннель, БД и очередь
+.\scripts\llm_local.ps1 -DryRun -ImageDatesLimit 1
+.\scripts\llm_local.ps1 -SkipImageDates  # только llm_enricher
+```
+
+Параметры: `-SshTarget` (по умолчанию из `VPS_SSH_TARGET`), `-SshKey`, `-LocalPort`, `-Model`, `-VisionModel`, `-OllamaHost`. Если SSH нестабилен, можно указать `-SshProxyCommand "C:/path/to/python.exe C:/path/to/ssh_proxy.py %h %p"` (используется и для команд, и для туннеля). При обрыве туннеля во время шага скрипт перезапускает его и повторяет шаг (до 3 попыток).
 
 ### 4a. Ollama / LLM и vision (опционально, если Ollama на VPS)
 
