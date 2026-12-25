@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text
 from src.database.db import insert_event, engine
 from src.utils import validate_dates
-from galleries_config import VK_GROUPS
+from galleries_config import VK_GROUPS, vk_group_city
 
 load_dotenv()
 
@@ -121,7 +121,7 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
                 "description": None,
                 "start_date": start_date,
                 "end_date": end_date,
-                "city": None,
+                "city": vk_group_city(domain),
                 "address": None,
                 "url": f"https://vk.com/{domain}?w=wall{owner_id}_{post_id}",
                 "raw_text": text,
