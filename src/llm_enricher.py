@@ -1,3 +1,4 @@
+import argparse
 import ollama
 import json
 import re
@@ -132,6 +133,16 @@ def build_update_params(row, extracted):
     category_val = clean_llm_text(extracted.get("category"))
     if category_val not in _ALLOWED_CATEGORIES:
         category_val = clean_llm_text(row.get("category"))
+    if category_val not in _ALLOWED_CATEGORIES:
+        # Модель распознала событие, но не дала допустимую категорию:
+        # не оставляем строку навсегда в очереди (summary IS NULL OR category IS NULL).
+        category_val = "Другое"
+
+    if summary_val is None:
+        # Fallback, если модель вернула событие без summary: берём сырой текст,
+        # чтобы запись завершила LLM-очередь и получила эмбеддинг.
+        raw_preview = re.sub(r"\s+", " ", str(row.get("raw_text") or "")).strip()
+        summary_val = raw_preview[:300].rstrip() or title_val
 
     addr_val = (
         clean_llm_text(extracted.get("address"))
@@ -228,6 +239,21 @@ def extract_with_llm(
         return None
 
 
+def has_extracted_event_data(extracted) -> bool:
+    """Отличает пустой ответ модели ({} = не событие) от ошибки/пустых полей."""
+    if not isinstance(extracted, dict) or not extracted:
+        return False
+    if clean_summary(extracted.get("summary")):
+        return True
+    if clean_llm_text(extracted.get("title")):
+        return True
+    if clean_llm_text(extracted.get("category")) in _ALLOWED_CATEGORIES:
+        return True
+    if parse_date(extracted.get("start_date")) or parse_date(extracted.get("end_date")):
+        return True
+    return False
+
+
 def parse_date(date_str):
     if not date_str or not isinstance(date_str, str):
         return None
@@ -239,22 +265,27 @@ def parse_date(date_str):
         return None
 
 
-def enrich_with_llm():
-    # Берем события, где есть текст, но нет дат (или они мусорные)
+def enrich_with_llm(limit: int | None = None):
+    # Берем события, где не хватает summary/category и они ещё не отклонены.
+    sql = """
+        SELECT id, source, title, raw_text, published_at,
+               start_date, end_date,
+               summary, category, address, city,
+               image_title, image_author,
+               image_start_date, image_end_date, image_dates_text,
+               expert_status
+        FROM events
+        WHERE raw_text IS NOT NULL
+          AND (summary IS NULL OR category IS NULL)
+          AND (expert_status IS NULL OR expert_status <> 'rejected')
+        ORDER BY id
+    """
+    params = {}
+    if limit is not None and limit > 0:
+        sql += " LIMIT :limit"
+        params["limit"] = int(limit)
     with engine.begin() as conn:
-        rows = conn.execute(text("""
-            SELECT id, source, title, raw_text, published_at,
-                   start_date, end_date,
-                   summary, category, address, city,
-                   image_title, image_author,
-                   image_start_date, image_end_date, image_dates_text
-            FROM events
-            WHERE raw_text IS NOT NULL 
-              --AND (start_date IS NULL OR address IS NULL OR summary IS NULL OR category IS NULL)
-              AND (summary IS NULL OR category IS NULL)
-              AND (expert_status IS NULL OR expert_status <> 'rejected')
-            --LIMIT 50 
-        """)).mappings().all()
+        rows = conn.execute(text(sql), params).mappings().all()
 
     print(f"Найдено {len(rows)} событий для LLM-обработки.")
 
@@ -281,13 +312,37 @@ def enrich_with_llm():
             raw_text_short, image_hint, reference_date=row["published_at"]
         )
 
-        # Если модель поняла, что это не выставка (пустой JSON)
-        if not extracted:
-            print(f"Модель определила ID {event_id} как мусор (не выставка).")
-            # Можно удалить или пометить
-            # with engine.connect() as conn:
-            #     conn.execute(text("DELETE FROM events WHERE id = :id"), {"id": event_id})
+        # Ошибка вызова/парсинга JSON: не считаем мусором, повторим в следующий раз.
+        if extracted is None:
+            print(f"Ошибка LLM для ID {event_id}: оставляем в очереди.")
             continue
+
+        # Если модель поняла, что это не событие (пустой JSON или пустые поля),
+        # помечаем rejected, чтобы строка не крутилась в очереди LLM вечно
+        # (feed/retrieval такие записи уже исключают).
+        expert_status = clean_llm_text(row.get("expert_status"))
+        if not has_extracted_event_data(extracted):
+            if expert_status in ("liked", "skipped"):
+                # Эксперт уже разметил запись как событие (liked/skipped):
+                # не отклоняем её, а закрываем очередь fallback-полями.
+                print(
+                    f"Модель не распознала ID {event_id}, но expert_status="
+                    f"{expert_status!r}: заполняю summary/category из текста поста."
+                )
+            else:
+                print(f"Модель определила ID {event_id} как мусор (не выставка) -> rejected.")
+                with engine.begin() as conn:
+                    result = conn.execute(text("""
+                        UPDATE events
+                        SET expert_status = 'rejected'
+                        WHERE id = :id
+                          AND (expert_status IS NULL OR expert_status = '')
+                    """), {"id": event_id})
+                if result.rowcount:
+                    print("  Помечено: expert_status='rejected'.")
+                else:
+                    print("  expert_status уже задан, не меняю.")
+                continue
 
         print(
             "  text : "
@@ -325,12 +380,25 @@ def enrich_with_llm():
 
 
 if __name__ == "__main__":
-    import sys
+    parser = argparse.ArgumentParser(
+        description="LLM-обогащение событий (summary, category, даты)"
+    )
+    parser.add_argument(
+        "model",
+        nargs="?",
+        default=None,
+        help="Имя модели Ollama (по умолчанию config.LLM_MODEL_NAME)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Максимум событий за запуск (по умолчанию без лимита)",
+    )
+    args = parser.parse_args()
 
     # Если передана модель в аргументах, используем её
-    if len(sys.argv) > 1:
-        import config
+    if args.model:
+        config.LLM_MODEL_NAME = args.model
 
-        config.LLM_MODEL_NAME = sys.argv[1]
-
-    enrich_with_llm()
+    enrich_with_llm(limit=args.limit)

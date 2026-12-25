@@ -20,8 +20,14 @@
 #   .\scripts\llm_local.ps1 -SshTarget ubuntu@<VPS_IP> -CheckOnly
 #   .\scripts\llm_local.ps1 -DryRun -ImageDatesLimit 1
 #   .\scripts\llm_local.ps1 -WithEmbeddings
-#   .\scripts\llm_local.ps1 -SshTarget ubuntu@VPS_IP -SkipImageDates
+#   .\scripts\llm_local.ps1 -SkipImageDates -WithEmbeddings
+#   .\scripts\llm_local.ps1 -LlmLimit 50 -ImageDatesLimit 10
+#   .\scripts\llm_local.ps1 -AllVision -ImageDatesLimit 10   # vision по всем VK-постам, не только актуальный пул
 #   .\scripts\llm_local.ps1 -SshTarget ubuntu@VPS_IP -SshProxyCommand "C:/path/python.exe C:/path/ssh_proxy.py %h %p"
+#
+# Лимиты: по умолчанию ЛИМИТОВ НЕТ (ImageDatesLimit=0, LlmLimit=0 -> аргумент
+# --limit не передаётся). image_dates по умолчанию идёт с --pool-only (только
+# актуальный пул); -AllVision снимает --pool-only (может занять часы).
 #
 # В .env VPS при этом остаётся ENABLE_LLM=false (DAG VPS не запускает LLM).
 
@@ -41,6 +47,8 @@ param(
     [switch]$DryRun,
     [switch]$RetryErrors,
     [int]$ImageDatesLimit = 0,
+    [int]$LlmLimit = 0,
+    [switch]$AllVision,
     [switch]$CheckOnly,
     [switch]$SkipTunnel,
     [switch]$SkipOllamaCheck
@@ -121,7 +129,7 @@ else {
 }
 $sshArgs += @(
     "-o", "BatchMode=yes",
-    "-o", "ConnectTimeout=20",
+    "-o", "ConnectTimeout=90",
     "-o", "ServerAliveInterval=15",
     "-o", "ServerAliveCountMax=4"
 )
@@ -227,7 +235,7 @@ function Start-SshTunnel {
         $proc = Start-Process -FilePath "ssh" -ArgumentList $tunnelArgString `
             -PassThru -WindowStyle Hidden -RedirectStandardError $tunnelErr
 
-        $deadline = (Get-Date).AddSeconds(45)
+        $deadline = (Get-Date).AddSeconds(120)
         $opened = $false
         while (-not $opened) {
             if (Test-TcpPort -HostName $LocalHost -Port $LocalPort) {
@@ -240,10 +248,15 @@ function Start-SshTunnel {
         }
 
         if ($opened) {
-            $script:Tunnel = $proc
-            $script:TunnelErr = $tunnelErr
-            Write-Log "SSH-туннель поднят (PID $($proc.Id))."
-            return
+            # Порт может открыться до завершения аутентификации/проброса.
+            # Убеждаемся, что процесс ssh не умер сразу после открытия порта.
+            Start-Sleep -Seconds 2
+            if ((-not $proc.HasExited) -and (Test-TcpPort -HostName $LocalHost -Port $LocalPort)) {
+                $script:Tunnel = $proc
+                $script:TunnelErr = $tunnelErr
+                Write-Log "SSH-туннель поднят (PID $($proc.Id))."
+                return
+            }
         }
 
         $errText = ""
@@ -268,7 +281,9 @@ query = """
 SELECT
     count(*) AS total,
     count(*) FILTER (WHERE embedding IS NULL) AS no_embedding,
-    count(*) FILTER (WHERE embedding_source = 'raw') AS raw_embedding,
+    count(*) FILTER (WHERE embedding_source = 'raw') AS raw_embedding_total,
+    count(*) FILTER (WHERE embedding_source = 'raw'
+                     AND (expert_status IS NULL OR expert_status <> 'rejected')) AS raw_embedding,
     count(*) FILTER (WHERE summary IS NOT NULL AND category IS NOT NULL) AS llm_done,
     count(*) FILTER (WHERE (summary IS NULL OR category IS NULL)
                      AND raw_text IS NOT NULL
@@ -276,25 +291,44 @@ SELECT
     count(*) FILTER (WHERE (summary IS NULL OR category IS NULL)
                      AND raw_text IS NULL
                      AND (expert_status IS NULL OR expert_status <> 'rejected')) AS llm_no_text,
+    count(*) FILTER (WHERE expert_status = 'rejected') AS rejected,
     count(*) FILTER (WHERE image_url IS NOT NULL AND image_url <> ''
-                     AND source = 'vk' AND image_dates_processed_at IS NULL) AS vision_pending
+                     AND source = 'vk' AND image_dates_processed_at IS NULL
+                     AND (start_date >= CURRENT_DATE
+                          OR COALESCE(end_date, start_date + INTERVAL '1 month') >= CURRENT_DATE)
+                     AND (end_date IS NULL OR end_date <= start_date + INTERVAL '2 years')) AS vision_pool_pending,
+    count(*) FILTER (WHERE image_url IS NOT NULL AND image_url <> ''
+                     AND source = 'vk' AND image_dates_processed_at IS NULL) AS vision_all_pending
 FROM events
 """
 with engine.connect() as conn:
     row = conn.execute(text(query)).mappings().one()
 print(
     "total={total} llm_done={llm_done} llm_pending={llm_pending} "
-    "llm_no_text={llm_no_text} vision_pending={vision_pending} "
-    "no_embedding={no_embedding} raw_embedding={raw_embedding}".format(**row)
+    "llm_no_text={llm_no_text} rejected={rejected} "
+    "vision_pool_pending={vision_pool_pending} vision_all_pending={vision_all_pending} "
+    "no_embedding={no_embedding} raw_embedding={raw_embedding} "
+    "raw_embedding_total={raw_embedding_total}".format(**row)
 )
 '@
 
 function Get-QueueStats {
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    $output = $queueCode | & $Python - 2>&1
-    $exit = $LASTEXITCODE
-    $ErrorActionPreference = $prev
+    param([int]$MaxAttempts = 4)
+    $output = @()
+    $exit = 1
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $output = $queueCode | & $Python - 2>&1
+        $exit = $LASTEXITCODE
+        $ErrorActionPreference = $prev
+        if ($exit -eq 0) { break }
+        if ((-not $SkipTunnel) -and $attempt -lt $MaxAttempts) {
+            Write-Log "Не удалось получить статистику очереди (попытка $attempt/$MaxAttempts); перезапускаю SSH-туннель."
+            Stop-SshTunnel -Silent
+            try { Start-SshTunnel } catch { Write-Host $_.Exception.Message }
+        }
+    }
     if ($exit -ne 0) {
         $tail = @($output | Select-Object -Last 3) -join " | "
         throw "Не удалось получить статистику очереди: $tail"
@@ -313,9 +347,11 @@ function Get-QueueStats {
 function Format-Queue {
     param([hashtable]$Stats)
     return ("всего={0} llm_готово={1} llm_в_очереди={2} llm_без_текста={3} " +
-        "vision_в_очереди={4} без_эмбеддинга={5} raw_эмбеддинг={6}") -f `
+        "rejected={4} vision_в_пуле={5} vision_всего_в_очереди={6} " +
+        "без_эмбеддинга={7} raw_эмбеддинг={8} raw_всего={9}") -f `
         $Stats['total'], $Stats['llm_done'], $Stats['llm_pending'], $Stats['llm_no_text'], `
-        $Stats['vision_pending'], $Stats['no_embedding'], $Stats['raw_embedding']
+        $Stats['rejected'], $Stats['vision_pool_pending'], $Stats['vision_all_pending'], `
+        $Stats['no_embedding'], $Stats['raw_embedding'], $Stats['raw_embedding_total']
 }
 
 function Test-OllamaAvailable {
@@ -342,7 +378,7 @@ function Invoke-PythonStep {
     param(
         [string]$Title,
         [string[]]$Arguments,
-        [int]$MaxAttempts = 3
+        [int]$MaxAttempts = 5
     )
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         Write-Log ""
@@ -363,10 +399,12 @@ function Invoke-PythonStep {
         $ErrorActionPreference = $prev
         if ($exit -eq 0) { return }
 
-        if ((-not $SkipTunnel) -and (-not (Test-SshTunnelAlive)) -and $attempt -lt $MaxAttempts) {
-            Write-Log "SSH-туннель оборвался во время шага '$Title'; перезапускаю и повторяю (попытка $($attempt + 1)/$MaxAttempts)."
+        if ((-not $SkipTunnel) -and $attempt -lt $MaxAttempts) {
+            # Шаг идемпотентен: при любой ошибке (чаще всего — обрыв туннеля,
+            # который не всегда виден через Test-TcpPort) перезапускаем туннель и повторяем.
+            Write-Log "Шаг '$Title' не выполнен (код $exit); перезапускаю SSH-туннель и повторяю (попытка $($attempt + 1)/$MaxAttempts)."
             Stop-SshTunnel -Silent
-            Start-SshTunnel
+            try { Start-SshTunnel } catch { Write-Host $_.Exception.Message }
             continue
         }
         throw "Шаг '$Title' завершился с кодом $exit (см. лог $LogFile)."
@@ -410,18 +448,25 @@ try {
     }
     else {
         if ($runImage) {
-            $imgArgs = @("-m", "src.image_dates", "--pool-only", "--model", $VisionModel)
+            $imgArgs = @("-m", "src.image_dates")
+            if (-not $AllVision) { $imgArgs += "--pool-only" }
+            $imgArgs += @("--model", $VisionModel)
             if ($ImageDatesLimit -gt 0) { $imgArgs += @("--limit", "$ImageDatesLimit") }
             if ($RetryErrors) { $imgArgs += "--retry-errors" }
             if ($DryRun) { $imgArgs += "--dry-run" }
-            Invoke-PythonStep -Title "image_dates --pool-only (vision: $VisionModel)" -Arguments $imgArgs
+            $imgMode = if ($AllVision) { "все VK-посты" } else { "pool-only" }
+            Invoke-PythonStep -Title "image_dates ($imgMode, vision: $VisionModel)" -Arguments $imgArgs
         }
         elseif (-not $DryRun) {
             Write-Log "image_dates пропущен (-SkipImageDates)."
         }
 
         if ($runLlm) {
-            Invoke-PythonStep -Title "llm_enricher ($Model)" -Arguments @("-m", "src.llm_enricher", $Model)
+            $llmArgs = @("-m", "src.llm_enricher")
+            if ($LlmLimit -gt 0) { $llmArgs += @("--limit", "$LlmLimit") }
+            $llmArgs += $Model
+            $llmLimitLabel = if ($LlmLimit -gt 0) { "$LlmLimit" } else { "без лимита" }
+            Invoke-PythonStep -Title "llm_enricher ($Model, лимит: $llmLimitLabel)" -Arguments $llmArgs
         }
         elseif ($SkipLlm -and (-not $DryRun)) {
             Write-Log "llm_enricher пропущен (-SkipLlm)."
@@ -455,13 +500,16 @@ try {
                 Write-Log "DryRun: изменения в БД не вносились."
             }
             else {
-                $enriched = [Math]::Max(0, $before['llm_pending'] - $after['llm_pending'])
+                $closed = [Math]::Max(0, $before['llm_pending'] - $after['llm_pending'])
+                $newRejected = [Math]::Max(0, $after['rejected'] - $before['rejected'])
                 $embedded = [Math]::Max(0, $before['no_embedding'] - $after['no_embedding'])
-                $reembedded = [Math]::Max(0, $before['raw_embedding'] - $after['raw_embedding'])
-                Write-Log ("Итог: обогащено LLM={0}, осталось llm_pending={1}, новых эмбеддингов={2}, пересчитано raw->llm={3}." -f `
-                    $enriched, $after['llm_pending'], $embedded, $reembedded)
+                Write-Log (("Итог: закрыто LLM-очереди={0} (llm_pending {1}->{2}), новых rejected={3}, " +
+                    "новых эмбеддингов={4}, raw_активных {5}->{6}, raw_всего {7}->{8}.") -f `
+                    $closed, $before['llm_pending'], $after['llm_pending'], $newRejected,
+                    $embedded, $before['raw_embedding'], $after['raw_embedding'],
+                    $before['raw_embedding_total'], $after['raw_embedding_total'])
                 if ($after['raw_embedding'] -gt 0 -and (-not $WithEmbeddings)) {
-                    Write-Log (("Внимание: raw-эмбеддингов {0}. Запустите скрипт с -WithEmbeddings " +
+                    Write-Log (("Внимание: активных raw-эмбеддингов {0}. Запустите скрипт с -WithEmbeddings " +
                         "или дождитесь следующего DAG на VPS, чтобы пересчитать эмбеддинги после LLM.") -f $after['raw_embedding'])
                 }
             }

@@ -201,14 +201,14 @@ python -m src.image_dates --retry-errors          # повторить ошиб�
 
 ### LLM-обогащение
 
-* Модель: аргумент `sys.argv[1]` или `config.LLM_MODEL_NAME`.
+* Модель: позиционный аргумент `model` или `config.LLM_MODEL_NAME`; `--limit N` ограничивает число событий за запуск (по умолчанию без лимита).
 * Текст длиннее 2000 символов обрезается по границе предложения (или пробела) с `WARNING` в лог.
 * Проверенные данные афиши передаются в промпт как факт-подсказка.
 * Годы у дат без года отсчитываются от даты публикации поста (`published_at`), а не от «сегодня»; если дата не указана в тексте/на афише, модель должна оставить поле пустым.
 * `end_date` от LLM дополнительно проверяется `src/utils.py::is_date_confirmed` (явная дата в `raw_text` или совпадение с `image_end_date`; для даты без года — правдоподобный год относительно `start_date`/`published_at`). Неподтверждённая дата сбрасывается в `NULL`.
 * Ответ модели валидируется: пустые/битые значения не затирают уже сохранённые `title`, `summary`, `category`, даты.
 * Записи с `expert_status='rejected'` пропускаются и не удаляются.
-* Пустой JSON `{}` означает «это не событие».
+* Пустой JSON `{}` (или ответ без полей события) означает «это не событие»: неразмеченная запись получает `expert_status='rejected'` (такие и так исключались из выдачи), чтобы не крутиться в LLM-очереди вечно. Если запись уже размечена экспертом (`liked`/`skipped`), `expert_status` не меняется, а `summary`/`category` заполняются fallback-значениями из текста поста. Ошибка вызова Ollama или невалидный JSON оставляют запись в очереди.
 
 ### Эмбеддинги
 
@@ -374,14 +374,22 @@ $env:OLLAMA_HOST="http://127.0.0.1:11434"; $env:ENABLE_LLM="true"
 
 ```powershell
 $env:VPS_SSH_TARGET = "ubuntu@<VPS_IP>"   # или передавайте -SshTarget
-.\scripts\llm_local.ps1                  # image_dates + llm_enricher
+.\scripts\llm_local.ps1                  # image_dates --pool-only + llm_enricher
 .\scripts\llm_local.ps1 -WithEmbeddings  # плюс пересчёт эмбеддингов после LLM
 .\scripts\llm_local.ps1 -CheckOnly       # только проверить туннель, БД и очередь
 .\scripts\llm_local.ps1 -DryRun -ImageDatesLimit 1
 .\scripts\llm_local.ps1 -SkipImageDates  # только llm_enricher
+.\scripts\llm_local.ps1 -SkipImageDates -WithEmbeddings
+.\scripts\llm_local.ps1 -LlmLimit 50 -ImageDatesLimit 10
+.\scripts\llm_local.ps1 -AllVision -ImageDatesLimit 10  # vision по всем VK-постам, не только пул
 ```
 
-Параметры: `-SshTarget` (по умолчанию из `VPS_SSH_TARGET`), `-SshKey`, `-LocalPort`, `-Model`, `-VisionModel`, `-OllamaHost`. Если SSH нестабилен, можно указать `-SshProxyCommand "C:/path/to/python.exe C:/path/to/ssh_proxy.py %h %p"` (используется и для команд, и для туннеля). При обрыве туннеля во время шага скрипт перезапускает его и повторяет шаг (до 3 попыток).
+Параметры: `-SshTarget` (по умолчанию из `VPS_SSH_TARGET`), `-SshKey`, `-LocalPort`, `-Model`, `-VisionModel`, `-OllamaHost`, `-SkipImageDates`, `-SkipLlm`, `-WithEmbeddings`, `-LlmLimit` (`0` = без лимита), `-ImageDatesLimit` (`0` = без лимита), `-AllVision` (снимает `--pool-only`), `-RetryErrors`, `-DryRun`, `-CheckOnly`, `-SkipTunnel`, `-SkipOllamaCheck`. Если SSH нестабилен, можно указать `-SshProxyCommand "C:/path/to/python.exe C:/path/to/ssh_proxy.py %h %p"` (используется и для команд, и для туннеля). При ошибке шага (чаще всего — обрыв туннеля) скрипт перезапускает туннель и повторяет идемпотентный шаг (до 5 попыток).
+
+Особенности очередей:
+* `llm_enricher` берёт `(summary IS NULL OR category IS NULL) AND raw_text IS NOT NULL AND expert_status <> 'rejected'`; `--limit N` ограничивает выборку. Пустой ответ модели (`{}` или поля без события) для неразмеченных записей помечается `expert_status='rejected'` (в выдаче такие и так исключались), чтобы очередь закрывалась; если запись уже размечена экспертом (`liked`/`skipped`), она не отклоняется, а получает fallback `summary` из текста и `category='Другое'`. Ошибка вызова Ollama/JSON оставляет запись в очереди.
+* `image_dates` по умолчанию идёт с `--pool-only` (актуальный пул). Старые VK-посты вне пула копятся в `vision_всего_в_очереди` и обрабатываются только с `-AllVision` (может занять часы).
+* `generate_embeddings` считает эмбеддинги для новых записей и пересчитывает `embedding_source='raw'` → `'llm'` после появления `summary`/`category`.
 
 ### 4a. Ollama / LLM и vision (опционально, если Ollama на VPS)
 
