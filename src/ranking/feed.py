@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from src.database.db import engine
+from galleries_config import VK_GROUP_CITIES
 from src.ranking.retrieval import profile_similarity
 from src.ranking.serving import (
     _aliases_of,
@@ -43,6 +44,49 @@ EXPERT_USER_ID = 313006830
 PROFILE_SOURCE = "vk_bot"
 
 DEFAULT_CITY = "Санкт-Петербург"
+
+
+def _sql_quote(value) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _effective_city_sql(alias: str = "e") -> str:
+    """SQL-выражение города: events.city, а при NULL — маппинг VK-группы.
+
+    Приоритет у уже сохранённого city (LLM/другое); маппинг применяется
+    только к пустым значениям source='vk'.
+    """
+    branches = " ".join(
+        f"WHEN {_sql_quote(domain)} THEN {_sql_quote(city)}"
+        for domain, city in sorted(VK_GROUP_CITIES.items())
+    )
+    return (
+        f"CASE "
+        f"WHEN NULLIF(BTRIM({alias}.city), '') IS NOT NULL THEN {alias}.city "
+        f"WHEN {alias}.source = 'vk' THEN "
+        f"CASE LOWER(BTRIM(SPLIT_PART({alias}.source_id, ':', 1))) "
+        f"{branches} ELSE NULL END "
+        f"ELSE NULL END"
+    )
+
+
+_EFFECTIVE_CITY_SQL = _effective_city_sql("e")
+
+
+def _event_city_value(event) -> str | None:
+    """Город события с fallback по VK-сообществу, если city не заполнен."""
+    city_value = str(event.get("city") or "").strip()
+    if city_value:
+        return city_value
+    if event.get("source") == "vk":
+        domain = (
+            str(event.get("source_id") or "")
+            .split(":", 1)[0]
+            .strip()
+            .lower()
+        )
+        return VK_GROUP_CITIES.get(domain)
+    return None
 
 # Актуальный пул для выдачи: событие ещё не закончилось (end_date >= сегодня,
 # сравниваем с CURRENT_DATE, чтобы события, заканчивающиеся сегодня, оставались
@@ -428,7 +472,7 @@ def _build_explanation(
     days_left = (end - today).days if end else None
     days_to_start = (start - today).days if start else None
 
-    city_value = str(event.get("city") or "").strip()
+    city_value = str(_event_city_value(event) or "").strip()
     city_match = bool(city_value) and (
         city_value == city
         or (city == "Санкт-Петербург" and city_value == "СПб")
@@ -512,7 +556,8 @@ def _fetch_candidates(
 
     sql = text(f"""
         SELECT e.id, e.title, e.url, e.summary, e.category,
-               e.city, e.address, e.start_date, e.end_date, e.image_url,
+               {_EFFECTIVE_CITY_SQL} AS city,
+               e.address, e.start_date, e.end_date, e.image_url,
                e.vk_photo_attachment,
                e.source, e.source_id, e.raw_text, e.published_at,
                e.image_start_date, e.image_end_date, e.image_dates_text,
@@ -534,8 +579,9 @@ def _fetch_candidates(
               OR e.end_date <= e.start_date + INTERVAL '2 years'
           )
           AND (
-              e.city = :city
-              OR (:city = 'Санкт-Петербург' AND e.city = 'СПб')
+              {_EFFECTIVE_CITY_SQL} = :city
+              OR (:city = 'Санкт-Петербург'
+                  AND {_EFFECTIVE_CITY_SQL} = 'СПб')
           )
         ORDER BY {order_sql}
     """)
@@ -678,7 +724,8 @@ def explain_event(
 
     sql = text(f"""
         SELECT e.id, e.title, e.url, e.summary, e.category,
-               e.city, e.address, e.start_date, e.end_date, e.image_url,
+               {_EFFECTIVE_CITY_SQL} AS city,
+               e.address, e.start_date, e.end_date, e.image_url,
                e.source, e.source_id, e.image_start_date, e.image_end_date,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes

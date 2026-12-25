@@ -234,6 +234,68 @@ VK_GROUPS = [
 
 # https://artout.art/headfoot
 
+# Город VK-сообщества: fallback для city IS NULL (VK-посты, выдача, бэкфилл).
+# Неизвестные/непривязанные к одному городу (trianglegallery, cpx.art.gallery)
+# сюда не входят — для них city остаётся NULL (не угадываем).
+VK_GROUP_CITIES = {
+    "erarta": "Санкт-Петербург",
+    "garagemca": "Москва",
+    "mmoma_art": "Москва",
+    "winzavod.artcenter": "Москва",
+    "mythgallery": "Санкт-Петербург",
+    "annanovagallery": "Санкт-Петербург",
+    "kuryokhincenter": "Санкт-Петербург",
+    "gisichgallery": "Санкт-Петербург",
+    "gallery_573": "Санкт-Петербург",
+    "didi_art_gallery": "Санкт-Петербург",
+    "rosphoto.museum": "Санкт-Петербург",
+    "saray_gallery": "Санкт-Петербург",
+    "boreyartcentr": "Санкт-Петербург",
+    "arts_square_gallery": "Санкт-Петербург",
+    "art_exhibitions_spb": "Санкт-Петербург",
+    "spb_avangard": "Санкт-Петербург",
+    "kolhui_svinoe": "Санкт-Петербург",
+    "kgallery_saintp": "Санкт-Петербург",
+    "spb_academy_fine_arts": "Санкт-Петербург",
+    "molbertgallery2010": "Санкт-Петербург",
+    "colorslifegallery": "Санкт-Петербург",
+    "nonmuseum": "Санкт-Петербург",
+    "artgalleryspb": "Санкт-Петербург",
+    "artmuzaspb": "Санкт-Петербург",
+    "artgallery1445": "Санкт-Петербург",
+    "club_artlife": "Санкт-Петербург",
+    "art_mansarda_hud": "Санкт-Петербург",
+    "acinspb": "Санкт-Петербург",
+    "chemiakin_centre": "Санкт-Петербург",
+    "namegallery": "Санкт-Петербург",
+    "sculptorstudio": "Санкт-Петербург",
+    "museumxx_xxi": "Санкт-Петербург",
+    "jessicagallery": "Санкт-Петербург",
+    "arteficegallery22": "Санкт-Петербург",
+    "sevcableport": "Санкт-Петербург",
+    "belaiaraduga": "Санкт-Петербург",
+    "metamodernists_art": "Санкт-Петербург",
+    "levashovsky": "Санкт-Петербург",
+    "newhollandsp": "Санкт-Петербург",
+    "centrezotov": "Москва",
+    "manegepetersburg": "Санкт-Петербург",
+    "akhmatova.museum": "Санкт-Петербург",
+    "vacges2": "Москва",
+    "brodsky.online": "Санкт-Петербург",
+    "benua1890": "Санкт-Петербург",
+    "imago_exhibition": "Санкт-Петербург",
+    "nota_lib": "Санкт-Петербург",
+    "art_os_spb": "Санкт-Петербург",
+}
+
+
+def vk_group_city(domain):
+    """Город VK-сообщества по домену; None для неизвестных (не угадываем)."""
+    if not domain:
+        return None
+    return VK_GROUP_CITIES.get(str(domain).strip().lower())
+
+
 # Названия VK-сообществ (domain из source_id -> название галереи).
 # Для неизвестных доменов serving покажет сам domain.
 VK_GROUP_NAMES = {g["domain"]: g["display_name"] for g in VK_GROUPS}

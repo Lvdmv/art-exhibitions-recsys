@@ -69,6 +69,13 @@ Serving:
 
 Второй этап ранжирования вынесен в интерфейс `feed.rank_candidates(events, mode, user_id, profile_tags, city, today)` — сейчас это identity (retrieval-only). Второй источник кандидатов — `retrieval.retrieve_collaborative_candidates(...)`, пока возвращает `None`. Оба хука оставлены под будущие ALS/ItemKNN и CatBoost/rule-based ранкер; сейчас они не подключены.
 
+Город VK-события определяется по сообществу (`VK_GROUP_CITIES` в `galleries_config.py`): парсер VK пишет его при вставке, если `city` ещё пуст (уже заполненный `city` от LLM/других источников не перезаписывается — `COALESCE(events.city, EXCLUDED.city)`), а `feed.py` дополнительно подставляет маппинг как fallback для `city IS NULL` при отборе/объяснении. Неизвестные домены остаются без города. Для уже накопленных записей есть идемпотентный бэкфилл:
+
+```bash
+python -m src.backfill_vk_city --dry-run
+python -m src.backfill_vk_city
+```
+
 Ранкер CatBoost (`src/ranking/predictor.py`, `ranker_model.pkl`, `catboost_info/`) — **задел под будущее ранжирование**: он обучается `train_ranker.py`, но в текущей выдаче не используется. Перед подключением надо исправить рассинхрон признаков (обучение на 4, `predictor.py` строит 3).
 
 ---
