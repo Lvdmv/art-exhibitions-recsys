@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (33 колонки).
+-- Соответствует фактической структуре таблицы events в рабочей БД (34 колонки).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS events (
     raw_text      TEXT,
     created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     embedding     vector(384),
+    -- источник текста эмбеддинга: 'llm' (summary/category) или 'raw' (fallback)
+    embedding_source VARCHAR(16),
     expert_status VARCHAR(20),
     category      VARCHAR(50),
     summary       TEXT,
