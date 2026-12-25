@@ -22,6 +22,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.database.db import engine
 from galleries_config import VK_GROUP_CITIES
+from config import (
+    SYNTHETIC_SOURCE,
+    SYNTHETIC_USER_ID_MAX,
+    SYNTHETIC_USER_ID_MIN,
+)
 from src.ranking.retrieval import profile_similarity
 from src.ranking.serving import (
     _aliases_of,
@@ -51,10 +56,11 @@ def _sql_quote(value) -> str:
 
 
 def _effective_city_sql(alias: str = "e") -> str:
-    """SQL-выражение города: events.city, а при NULL — маппинг VK-группы.
+    """SQL-выражение города: маппинг VK-группы приоритетнее events.city.
 
-    Приоритет у уже сохранённого city (LLM/другое); маппинг применяется
-    только к пустым значениям source='vk'.
+    Для source='vk' с известным доменом всегда возвращается город из
+    VK_GROUP_CITIES (даже если сохранён другой city от LLM). Для неизвестных
+    доменов и не-VK используется сохранённый city.
     """
     branches = " ".join(
         f"WHEN {_sql_quote(domain)} THEN {_sql_quote(city)}"
@@ -62,11 +68,11 @@ def _effective_city_sql(alias: str = "e") -> str:
     )
     return (
         f"CASE "
-        f"WHEN NULLIF(BTRIM({alias}.city), '') IS NOT NULL THEN {alias}.city "
-        f"WHEN {alias}.source = 'vk' THEN "
-        f"CASE LOWER(BTRIM(SPLIT_PART({alias}.source_id, ':', 1))) "
-        f"{branches} ELSE NULL END "
-        f"ELSE NULL END"
+        f"WHEN {alias}.source = 'vk' THEN COALESCE(("
+        f"CASE LOWER(BTRIM(SPLIT_PART(COALESCE({alias}.source_id, ''), ':', 1))) "
+        f"{branches} ELSE NULL END"
+        f"), NULLIF(BTRIM({alias}.city), '')) "
+        f"ELSE {alias}.city END"
     )
 
 
@@ -74,10 +80,7 @@ _EFFECTIVE_CITY_SQL = _effective_city_sql("e")
 
 
 def _event_city_value(event) -> str | None:
-    """Город события с fallback по VK-сообществу, если city не заполнен."""
-    city_value = str(event.get("city") or "").strip()
-    if city_value:
-        return city_value
+    """Город события: маппинг VK-сообщества приоритетнее city события."""
     if event.get("source") == "vk":
         domain = (
             str(event.get("source_id") or "")
@@ -85,8 +88,11 @@ def _event_city_value(event) -> str | None:
             .strip()
             .lower()
         )
-        return VK_GROUP_CITIES.get(domain)
-    return None
+        mapped = VK_GROUP_CITIES.get(domain)
+        if mapped:
+            return mapped
+    city_value = str(event.get("city") or "").strip()
+    return city_value or None
 
 # Актуальный пул для выдачи: событие ещё не закончилось (end_date >= сегодня,
 # сравниваем с CURRENT_DATE, чтобы события, заканчивающиеся сегодня, оставались
@@ -385,14 +391,27 @@ def _event_tags(category) -> list[str]:
     return result
 
 
+def _is_synthetic_user(user_id) -> bool:
+    """Пользователь из отдельного диапазона искусственных LLM-юзеров."""
+    try:
+        uid = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    return SYNTHETIC_USER_ID_MIN <= uid <= SYNTHETIC_USER_ID_MAX
+
+
 def _load_positive_profile(user_id: int):
     """Взвешенные средние text/image-векторы по click/like пользователя.
 
     like весит LIKE_WEIGHT, click — CLICK_WEIGHT; шумные click по пустым
-    карточкам отбрасываются. В профиль попадают только действия из
-    PROFILE_SOURCE (vk_bot); разметка из vk_recs_bot — рабочая, а не вкусовая.
+    карточкам отбрасываются. В профиль реального пользователя попадают
+    только не-синтетические действия из PROFILE_SOURCE (vk_bot); для
+    синтетического user_id — его действия из SYNTHETIC_SOURCE
+    (is_synthetic=TRUE), чтобы не смешивать с реальными.
     Возвращает (has_positive, text_profile, image_profile, profile_tags).
     """
+    synthetic = _is_synthetic_user(user_id)
+    profile_source = SYNTHETIC_SOURCE if synthetic else PROFILE_SOURCE
     with engine.connect() as conn:
         rows = conn.execute(
             text("""
@@ -405,8 +424,13 @@ def _load_positive_profile(user_id: int):
                 WHERE ui.user_id = :user_id
                   AND ui.action IN ('click', 'like')
                   AND ui.source = :profile_source
+                  AND ui.is_synthetic = :is_synthetic
             """),
-            {"user_id": int(user_id), "profile_source": PROFILE_SOURCE},
+            {
+                "user_id": int(user_id),
+                "profile_source": profile_source,
+                "is_synthetic": synthetic,
+            },
         ).mappings().all()
 
     text_acc = None
@@ -569,6 +593,7 @@ def _fetch_candidates(
             FROM user_interactions
             WHERE user_id = :expert_id
               AND action = 'like'
+              AND is_synthetic = FALSE
             GROUP BY event_id
         ) pop ON pop.event_id = e.id
         WHERE e.embedding IS NOT NULL
@@ -735,6 +760,7 @@ def explain_event(
             FROM user_interactions
             WHERE user_id = :expert_id
               AND action = 'like'
+              AND is_synthetic = FALSE
             GROUP BY event_id
         ) pop ON pop.event_id = e.id
         WHERE e.id = :event_id
