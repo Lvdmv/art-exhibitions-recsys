@@ -45,6 +45,20 @@ def get_latest_post_date(domain: str):
 def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
     """Забирает посты со стены сообщества с пагинацией (историей)."""
     latest_date = get_latest_post_date(domain)
+    mapped_city = vk_group_city(domain)
+    # Для логирования расхождений при перезаписи city по маппингу VK-группы.
+    with engine.connect() as conn:
+        existing_cities = {
+            str(source_id): city
+            for source_id, city in conn.execute(
+                text("""
+                    SELECT source_id, city
+                    FROM events
+                    WHERE source = 'vk' AND source_id LIKE :pattern
+                """),
+                {"pattern": f"{domain}:%"},
+            )
+        }
     total_saved = 0
     reached_old_posts = False  # Флаг, что дошли до старых постов
 
@@ -114,14 +128,23 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
                 extract_date(text), None, post_date
             )
 
+            source_id = f"{domain}:{post_id}"
+            if mapped_city:
+                old_city = str(existing_cities.get(source_id) or "").strip()
+                if old_city and old_city != mapped_city:
+                    print(
+                        f"[city] vk/{source_id}: {old_city!r} -> "
+                        f"{mapped_city!r} (маппинг VK-группы приоритетнее)"
+                    )
+
             insert_event({
                 "source": "vk",
-                "source_id": f"{domain}:{post_id}",
+                "source_id": source_id,
                 "title": title,
                 "description": None,
                 "start_date": start_date,
                 "end_date": end_date,
-                "city": vk_group_city(domain),
+                "city": mapped_city,
                 "address": None,
                 "url": f"https://vk.com/{domain}?w=wall{owner_id}_{post_id}",
                 "raw_text": text,

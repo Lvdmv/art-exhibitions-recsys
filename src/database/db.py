@@ -35,9 +35,11 @@ def insert_event(event: dict):
     expert_status) не трогаются.
 
     Обновление идёт через COALESCE: если парсер передал NULL (например, VK-пост без даты),
-    уже сохранённое значение не затирается. Для city приоритет у уже заполненного
-    значения (LLM/другой источник): fallback из парсера/маппинга пишется только
-    если city ещё NULL.
+    уже сохранённое значение не затирается. Для city приоритет у маппинга VK-группы:
+    если для source='vk' передан непустой city (vk_group_city), он перезаписывает
+    прежнее значение (в т.ч. от LLM). Для неизвестных групп парсер передаёт NULL —
+    сохранённый city (LLM/другой источник) остаётся, для не-VK работает прежний
+    приоритет уже заполненного значения.
     """
     # Парсеры передают разные наборы ключей (например, галереи не передают published_at),
     # поэтому подставляем None для отсутствующих полей.
@@ -68,7 +70,11 @@ def insert_event(event: dict):
             description = COALESCE(EXCLUDED.description, events.description),
             start_date = COALESCE(EXCLUDED.start_date, events.start_date),
             end_date = COALESCE(EXCLUDED.end_date, events.end_date),
-            city = COALESCE(events.city, EXCLUDED.city),
+            city = CASE
+                WHEN EXCLUDED.source = 'vk' AND EXCLUDED.city IS NOT NULL
+                    THEN EXCLUDED.city
+                ELSE COALESCE(events.city, EXCLUDED.city)
+            END,
             address = COALESCE(EXCLUDED.address, events.address),
             url = COALESCE(EXCLUDED.url, events.url),
             raw_text = COALESCE(EXCLUDED.raw_text, events.raw_text),

@@ -30,11 +30,13 @@ def log_interaction(
     action: str,
     source: str = DEFAULT_SOURCE,
     meta: dict | None = None,
+    is_synthetic: bool = False,
 ) -> bool:
     """Записывает действие пользователя. При повторе обновляет created_at.
 
     meta — необязательный JSON-контекст действия (например, для click:
-    has_image / has_summary / summary_len).
+    has_image / has_summary / summary_len). is_synthetic помечает действия
+    искусственных LLM-пользователей (отдельный диапазон user_id).
     """
     if action not in ACTIONS:
         raise ValueError(f"Неизвестное действие: {action!r}")
@@ -51,16 +53,19 @@ def log_interaction(
             conn.execute(
                 text("""
                     INSERT INTO user_interactions
-                        (user_id, event_id, action, source, created_at, meta)
+                        (user_id, event_id, action, source, created_at,
+                         meta, is_synthetic)
                     VALUES
                         (:user_id, :event_id, :action, :source,
-                         CURRENT_TIMESTAMP, CAST(:meta AS jsonb))
+                         CURRENT_TIMESTAMP, CAST(:meta AS jsonb),
+                         :is_synthetic)
                     ON CONFLICT (user_id, event_id, action) DO UPDATE SET
                         created_at = EXCLUDED.created_at,
                         source = EXCLUDED.source,
                         meta = COALESCE(
                             EXCLUDED.meta, user_interactions.meta
-                        )
+                        ),
+                        is_synthetic = EXCLUDED.is_synthetic
                 """),
                 {
                     "user_id": int(user_id),
@@ -68,6 +73,7 @@ def log_interaction(
                     "action": action,
                     "source": source,
                     "meta": meta_json,
+                    "is_synthetic": bool(is_synthetic),
                 },
             )
         return True

@@ -69,11 +69,11 @@ Serving:
 
 Второй этап ранжирования вынесен в интерфейс `feed.rank_candidates(events, mode, user_id, profile_tags, city, today)` — сейчас это identity (retrieval-only). Второй источник кандидатов — `retrieval.retrieve_collaborative_candidates(...)`, пока возвращает `None`. Оба хука оставлены под будущие ALS/ItemKNN и CatBoost/rule-based ранкер; сейчас они не подключены.
 
-Город VK-события определяется по сообществу (`VK_GROUP_CITIES` в `galleries_config.py`): парсер VK пишет его при вставке, если `city` ещё пуст (уже заполненный `city` от LLM/других источников не перезаписывается — `COALESCE(events.city, EXCLUDED.city)`), а `feed.py` дополнительно подставляет маппинг как fallback для `city IS NULL` при отборе/объяснении. Неизвестные домены остаются без города. Для уже накопленных записей есть идемпотентный бэкфилл:
+Город VK-события определяется по сообществу (`VK_GROUP_CITIES` в `galleries_config.py`) и **приоритетнее LLM**: парсер VK при каждом парсинге передаёт город из маппинга, а `insert_event` для `source='vk'` с известным доменом перезаписывает `city` (в том числе ранее записанный LLM). Для неизвестных доменов (`trianglegallery`, `cpx.art.gallery`) маппинга нет — прежний `city` сохраняется. `feed.py` использует тот же приоритет в SQL/Python (маппинг поверх `events.city`), для не-VK и неизвестных доменов — сохранённый `city`. Для уже накопленных записей есть идемпотентный бэкфилл: он перезаписывает все расхождения `city` с маппингом у известных доменов (логируя `old -> mapped`), неизвестные домены не трогает:
 
 ```bash
 python -m src.backfill_vk_city --dry-run
-python -m src.backfill_vk_city
+python -m src.backfill_vk_city            # --verbose по умолчанию, --quiet скрывает лог
 ```
 
 Ранкер CatBoost (`src/ranking/predictor.py`, `ranker_model.pkl`, `catboost_info/`) — **задел под будущее ранжирование**: он обучается `train_ranker.py`, но в текущей выдаче не используется. Перед подключением надо исправить рассинхрон признаков (обучение на 4, `predictor.py` строит 3).
@@ -235,17 +235,64 @@ python -m src.generate_image_embeddings --retry-errors
 
 ## 👥 Обратная связь пользователей
 
-Экспертная разметка хранится в `events.expert_status` (`liked`/`skipped`/`rejected`). Для будущих пользовательских сценариев добавлена отдельная таблица `user_interactions`:
+Экспертная разметка хранится в `events.expert_status` (`liked`/`skipped`/`rejected`). Для пользовательских сценариев есть отдельная таблица `user_interactions`:
 
-* поля: `user_id`, `event_id`, `action` (`view`/`click`/`like`/`skip`/`open_url`), `source` (канал: `vk_bot`/`vk_recs_bot`), `created_at`, `meta` (JSONB-контекст действия, например `has_image`/`has_summary` для `click`);
-* `UNIQUE(user_id, event_id, action)` — повторное действие обновляет `created_at` и `source`;
-* `src/feedback.py::log_interaction(user_id, event_id, action, source)` пишет действие; бот разметки дублирует свои like/skip с `source='vk_recs_bot'`;
+* поля: `user_id`, `event_id`, `action` (`view`/`click`/`like`/`skip`/`open_url`), `source` (канал: `vk_bot`/`vk_recs_bot`/`synthetic`), `created_at`, `meta` (JSONB-контекст действия, например `has_image`/`has_summary` для `click`), `is_synthetic` (по умолчанию `FALSE`);
+* `UNIQUE(user_id, event_id, action)` — повторное действие обновляет `created_at`, `source` и `is_synthetic`;
+* `src/feedback.py::log_interaction(user_id, event_id, action, source, is_synthetic=False)` пишет действие; бот разметки дублирует свои like/skip с `source='vk_recs_bot'`;
 * миграция накопленных экспертных меток (`user_id` берётся из `labeled_by`, а для старых записей с пустым `labeled_by` — указанный при запуске id):
 
 ```bash
 python -m src.feedback --migrate-expert <VK_USER_ID> --dry-run
 python -m src.feedback --migrate-expert <VK_USER_ID>
 ```
+
+### Псевдо-разметка LLM (`events.llm_*`)
+
+Для warm-start ранкера события **без** `expert_status` можно оценить локальной LLM (`llm_status`: `like`/`skip`/`uncertain`, `llm_score` 0..1, `llm_model`, `llm_labeled_at`). Это не экспертная метка: `expert_status` не изменяется, а при его появлении LLM-метка перестаёт учитываться (обучение выбирает LLM-строки только с `expert_status IS NULL`).
+
+```bash
+# Профиль пользователя 1602713 строится из его реальных click/like/skip (source='vk_bot').
+# Оцениваются события актуального пула с embedding IS NOT NULL и expert_status IS NULL.
+python -m src.llm_user_labeler --dry-run --limit 10
+python -m src.llm_user_labeler --batch-size 8          # модель по умолчанию config.LLM_MODEL_NAME
+python -m src.llm_user_labeler --all --reprocess --user-id 1602713
+```
+
+`--all` берёт все события без `expert_status`/`embedding` (не только актуальный пул), `--reprocess` переоценивает уже размеченные LLM. Ошибки Ollama/JSON и `uncertain` не закрывают очередь и не портят имеющиеся поля; запись идёт только в `llm_*` и только при `expert_status IS NULL`.
+
+Обучение ранкера с LLM-псевдо-метками (по умолчанию выключено; вес `config.LLM_LABEL_WEIGHT=0.25`, выборка `--llm-weight`):
+
+```bash
+python -m src.ranking.train_ranker
+python -m src.ranking.train_ranker --with-llm-labels --llm-weight 0.25
+```
+
+Экспертные метки всегда приоритетнее: LLM-строки (`llm_status IN ('like','skip')`, без `expert_status`) идут в train с пониженным `sample_weight`, не попадают в тест (тест только по экспертным `liked`/`skipped`) и исключены из случайных негативов. `uncertain` в обучение не берётся.
+
+### Синтетические пользователи (только для проверок)
+
+LLM-персоны и их действия лежат отдельно от реальных пользователей: таблица `synthetic_users(user_id, name, city, interests JSONB, persona, model, created_at)`, а действия в `user_interactions` помечаются `is_synthetic=TRUE`, `source='synthetic'`, `user_id` из диапазона `config.SYNTHETIC_USER_ID_MIN..MAX` (`9_000_000_000..9_999_999_999`). Они **не смешиваются** с реальными профилями (в `feed.py` профиль и популярность эксперта фильтруют `is_synthetic=FALSE`; для синтетического id профиль строится только из `source='synthetic'`), не используются в проде и не меняют `expert_status`.
+
+```bash
+python -m src.synthetic_users --users 50 --seed 42 --batch-size 10 --dry-run
+python -m src.synthetic_users --users 50 --seed 42 --batch-size 10
+python -m src.synthetic_users --clear                 # удалить всех синтетических пользователей/действия
+```
+
+Профили генерирует Ollama (`config.LLM_MODEL_NAME`; при ошибке — fallback-персоны), затем скрипт раскладывает `like`/`click`/`skip` по событиям актуального пула. Проверки (не подключены к продовой выдаче; `retrieval.retrieve_collaborative_candidates` по-прежнему `None`):
+
+```bash
+# ItemKNN/ALS (src/ranking/collab.py) с holdout и CatBoost на 4 признаках; нужны scipy/sklearn/pandas/catboost
+python -m src.synthetic_check collab
+python -m src.synthetic_check ranker
+python -m src.synthetic_check all --k 10
+
+# Нагрузка get_feed: конкурентные запросы синтетических пользователей, JSON с latency/QPS/ошибками
+python -m src.synthetic_load --concurrency 1,5,10,25,50 --repeat 1 --limit 5 --city auto
+```
+
+Синтетические метрики (`synthetic_check`) годятся только для проверки работоспособности пайплайна collaborative/ранкера — они оптимистичны по построению (действия сгенерированы из тех же профилей/эвристик) и не являются оценкой качества на реальных пользователях. Нагрузочный скрипт измеряет клиентскую latency/QPS через свой пул БД (по умолчанию у движка SQLAlchemy `pool_size=5, max_overflow=10`), поэтому при высокой конкурентности возможны клиентские таймауты `QueuePool`; ресурсы сервера (`CPU`, `RAM`) смотрите отдельно через `docker stats --no-stream`.
 
 ---
 

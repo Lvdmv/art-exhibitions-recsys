@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (34 колонки).
+-- Соответствует фактической структуре таблицы events в рабочей БД (38 колонок).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -46,8 +46,37 @@ CREATE TABLE IF NOT EXISTS events (
     -- разметка эксперта: когда и кем поставлена метка
     labeled_at    TIMESTAMP,
     labeled_by    BIGINT,
+    -- псевдо-разметка LLM для событий БЕЗ expert_status (не заменяет эксперта):
+    -- like/skip/uncertain + вероятность лайка 0..1 и модель
+    llm_status     VARCHAR(20),
+    llm_score      REAL,
+    llm_model      VARCHAR(200),
+    llm_labeled_at TIMESTAMP,
+    CONSTRAINT events_llm_status_check CHECK (
+        llm_status IS NULL OR llm_status IN ('like', 'skip', 'uncertain')
+    ),
     CONSTRAINT events_source_source_id_key UNIQUE (source, source_id)
 );
+
+-- Миграция существующей таблицы events (init_db() не меняет структуру
+-- CREATE TABLE IF NOT EXISTS, поэтому новые колонки добавляем явно).
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_status VARCHAR(20);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_score REAL;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_model VARCHAR(200);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_labeled_at TIMESTAMP;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'events_llm_status_check'
+          AND conrelid = 'events'::regclass
+    ) THEN
+        ALTER TABLE events ADD CONSTRAINT events_llm_status_check
+            CHECK (llm_status IS NULL
+                   OR llm_status IN ('like', 'skip', 'uncertain'));
+    END IF;
+END $$;
 
 -- Служебные индексы (используются фильтрами пайплайна и API).
 CREATE INDEX IF NOT EXISTS idx_events_city ON events (city);
@@ -55,6 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_events_start_date ON events (start_date);
 
 -- Быстрый отбор неразмеченных записей для инструмента разметки (VK-бот).
 CREATE INDEX IF NOT EXISTS idx_events_expert_status ON events (expert_status);
+CREATE INDEX IF NOT EXISTS idx_events_llm_status ON events (llm_status);
 
 -- HNSW-индекс для косинусного поиска по эмбеддингам (pgvector >= 0.5).
 -- Размерность vector(384) должна совпадать с config.EMBEDDING_DIM
@@ -67,23 +97,44 @@ CREATE INDEX IF NOT EXISTS events_image_embedding_idx
     ON events USING hnsw (image_embedding vector_cosine_ops);
 
 -- Многопользовательская обратная связь (отдельно от expert_status эксперта).
--- source — канал действия: 'vk_bot' / 'vk_recs_bot'.
+-- source — канал действия: 'vk_bot' / 'vk_recs_bot' / 'synthetic'.
+-- is_synthetic — действия искусственных LLM-пользователей (отдельный
+-- диапазон user_id), не смешиваются с реальными.
 -- Повторное действие (user_id, event_id, action) обновляет created_at.
 -- meta — JSON-контекст действия (например, для click: has_image/has_summary).
 CREATE TABLE IF NOT EXISTS user_interactions (
-    user_id    BIGINT       NOT NULL,
-    event_id   INTEGER      NOT NULL REFERENCES events(id) ON DELETE CASCADE,
-    action     VARCHAR(20)  NOT NULL,
-    source     VARCHAR(50)  NOT NULL,
-    created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    meta       JSONB,
+    user_id      BIGINT       NOT NULL,
+    event_id     INTEGER      NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    action       VARCHAR(20)  NOT NULL,
+    source       VARCHAR(50)  NOT NULL,
+    created_at   TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    meta         JSONB,
+    is_synthetic BOOLEAN      NOT NULL DEFAULT FALSE,
     CONSTRAINT user_interactions_user_event_action_key
         UNIQUE (user_id, event_id, action),
     CONSTRAINT user_interactions_action_check
         CHECK (action IN ('view', 'click', 'like', 'skip', 'open_url'))
 );
 
+ALTER TABLE user_interactions
+    ADD COLUMN IF NOT EXISTS is_synthetic BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE INDEX IF NOT EXISTS idx_user_interactions_user_created
     ON user_interactions (user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_user_interactions_event
     ON user_interactions (event_id);
+CREATE INDEX IF NOT EXISTS idx_user_interactions_synthetic
+    ON user_interactions (user_id) WHERE is_synthetic = TRUE;
+
+-- Искусственные пользователи (LLM-персоны) для нагрузочных/отладочных
+-- проверок collaborative и ранкера. user_id из отдельного диапазона
+-- (config.SYNTHETIC_USER_ID_MIN..MAX), не пересекается с реальными.
+CREATE TABLE IF NOT EXISTS synthetic_users (
+    user_id    BIGINT PRIMARY KEY,
+    name       VARCHAR(200) NOT NULL,
+    city       VARCHAR(100),
+    interests  JSONB,
+    persona    TEXT,
+    model      VARCHAR(200),
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

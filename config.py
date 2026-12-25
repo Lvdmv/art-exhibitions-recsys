@@ -23,4 +23,14 @@ DISLIKE_WEIGHT = 0.3
 # Вес визуального сходства (CLIP) в гибридном профиле; текст — 1 - вес
 IMAGE_SIMILARITY_WEIGHT = 0.5
 
+# Вес псевдо-меток LLM при обучении ранкера (warm-start, ниже экспертных;
+# события с expert_status используют только экспертную метку).
+LLM_LABEL_WEIGHT = 0.25
+
+# Диапазон user_id искусственных LLM-пользователей (не пересекается с
+# реальными VK id) и канал их действий в user_interactions.
+SYNTHETIC_USER_ID_MIN = 9_000_000_000
+SYNTHETIC_USER_ID_MAX = 9_999_999_999
+SYNTHETIC_SOURCE = "synthetic"
+
 
