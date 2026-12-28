@@ -522,6 +522,9 @@ def format_explanation(meta: dict) -> str:
     event_type = meta.get("event_type")
     if event_type:
         lines.append(f"Тип события: {event_type}")
+    llm_genre = meta.get("llm_genre")
+    if llm_genre:
+        lines.append(f"Жанр: {llm_genre}")
     return "\n".join(lines)
 
 

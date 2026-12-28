@@ -32,6 +32,7 @@ from src.ranking.retrieval import (
     ASSUMED_DURATION_SQL,
     MAX_EVENT_DURATION_SQL,
 )
+from src.ranking.serving import event_is_contemporary
 
 FEATURES = ["is_contemporary", "is_spb", "has_date", "similarity"]
 EXPERT_STATUSES = ("liked", "skipped")
@@ -84,13 +85,12 @@ def _row_features(row, profile) -> dict:
     return {
         "id": int(row["id"]),
         "event_id": int(row["id"]),
-        "is_contemporary": (
-            1 if row["category"] == "Современное искусство" else 0
-        ),
+        "is_contemporary": 1 if event_is_contemporary(row) else 0,
         "is_spb": 1 if row["city"] == "Санкт-Петербург" else 0,
         "has_date": 1 if row["start_date"] else 0,
         "similarity": _similarity_for(row, profile),
         "category": row["category"],
+        "llm_genre": row.get("llm_genre"),
         "city": row["city"],
         "start_date": row["start_date"],
         "end_date": row.get("end_date"),
@@ -100,7 +100,7 @@ def _row_features(row, profile) -> dict:
 def _load_experts():
     with engine.connect() as conn:
         rows = conn.execute(text("""
-            SELECT id, expert_status, category, city, start_date, end_date,
+            SELECT id, expert_status, category, llm_genre, city, start_date, end_date,
                    embedding, created_at,
                    COALESCE(labeled_at, created_at) AS ts
             FROM events
@@ -122,7 +122,7 @@ def _load_llm_rows(cutoff):
         params["cutoff"] = cutoff
     with engine.connect() as conn:
         rows = conn.execute(text(f"""
-            SELECT id, llm_status, llm_score, category, city,
+            SELECT id, llm_status, llm_score, category, llm_genre, city,
                    start_date, end_date, embedding, created_at
             FROM events
             WHERE {' AND '.join(where)}
@@ -161,7 +161,7 @@ def _load_sampled_rows(
         )
     # Детерминированная выборка в Python (seed), а не ORDER BY RANDOM().
     sql = f"""
-        SELECT id, category, city, start_date, end_date, embedding, created_at
+        SELECT id, category, llm_genre, city, start_date, end_date, embedding, created_at
         FROM events
         WHERE {' AND '.join(where)}
         ORDER BY id

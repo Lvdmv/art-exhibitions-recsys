@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import config
 from src.ranking import model_registry
+from src.ranking.serving import event_is_contemporary
 
 FEATURES = ["is_contemporary", "is_spb", "has_date", "similarity"]
 BASELINE_VERSION = "baseline"
@@ -30,9 +31,7 @@ def _feature_row(event: dict, similarity=None) -> dict:
     except (TypeError, ValueError):
         similarity = 0.0
     return {
-        "is_contemporary": (
-            1 if event.get("category") == "Современное искусство" else 0
-        ),
+        "is_contemporary": 1 if event_is_contemporary(event) else 0,
         "is_spb": (
             1 if event.get("city") == "Санкт-Петербург" else 0
         ),

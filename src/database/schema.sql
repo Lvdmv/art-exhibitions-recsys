@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (40 колонок).
+-- Соответствует фактической структуре таблицы events в рабочей БД (42 колонки).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -65,6 +65,15 @@ CREATE TABLE IF NOT EXISTS events (
             'мастер-класс', 'фестиваль', 'другое'
         )
     ),
+    -- жанр события от локальной LLM (Qwen), отдельно от category:
+    -- современное/классика/графика/мемориальная/другое
+    llm_genre    VARCHAR(30),
+    llm_genre_at TIMESTAMP,
+    CONSTRAINT events_llm_genre_check CHECK (
+        llm_genre IS NULL OR llm_genre IN (
+            'современное', 'классика', 'графика', 'мемориальная', 'другое'
+        )
+    ),
     CONSTRAINT events_source_source_id_key UNIQUE (source, source_id)
 );
 
@@ -76,6 +85,8 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_model VARCHAR(200);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_labeled_at TIMESTAMP;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_event_type VARCHAR(30);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_event_type_at TIMESTAMP;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_genre VARCHAR(30);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_genre_at TIMESTAMP;
 
 DO $$
 BEGIN
@@ -88,6 +99,20 @@ BEGIN
             CHECK (llm_event_type IS NULL OR llm_event_type IN (
                 'выставка', 'ярмарка', 'open_call', 'лекция', 'концерт',
                 'мастер-класс', 'фестиваль', 'другое'
+            ));
+    END IF;
+END $$;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'events_llm_genre_check'
+          AND conrelid = 'events'::regclass
+    ) THEN
+        ALTER TABLE events ADD CONSTRAINT events_llm_genre_check
+            CHECK (llm_genre IS NULL OR llm_genre IN (
+                'современное', 'классика', 'графика', 'мемориальная', 'другое'
             ));
     END IF;
 END $$;
@@ -114,6 +139,8 @@ CREATE INDEX IF NOT EXISTS idx_events_expert_status ON events (expert_status);
 CREATE INDEX IF NOT EXISTS idx_events_llm_status ON events (llm_status);
 CREATE INDEX IF NOT EXISTS idx_events_llm_event_type
     ON events (llm_event_type);
+CREATE INDEX IF NOT EXISTS idx_events_llm_genre
+    ON events (llm_genre);
 
 -- HNSW-индекс для косинусного поиска по эмбеддингам (pgvector >= 0.5).
 -- Размерность vector(384) должна совпадать с config.EMBEDDING_DIM

@@ -478,7 +478,7 @@ def llm_label_diagnostics() -> dict:
         rows = [
             dict(r)
             for r in conn.execute(text("""
-                SELECT id, llm_status, llm_score, summary, category, city,
+                SELECT id, llm_status, llm_score, summary, category, llm_genre, city,
                        start_date, end_date, embedding
                 FROM events
                 WHERE expert_status IS NULL

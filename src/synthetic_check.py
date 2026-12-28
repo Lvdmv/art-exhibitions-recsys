@@ -30,6 +30,7 @@ import config
 from src.database.db import engine
 from src.ranking import retrieval
 from src.ranking.collab import ALSModel, ItemKNNModel
+from src.ranking.serving import event_is_contemporary
 
 _POSITIVE_ACTIONS = ("like", "click")
 
@@ -87,7 +88,7 @@ def _load_synthetic_interactions():
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT ui.user_id, ui.event_id, ui.action, ui.meta,
-                   e.category, e.city, e.start_date, e.embedding
+                   e.category, e.llm_genre, e.city, e.start_date, e.embedding
             FROM user_interactions ui
             JOIN events e ON e.id = ui.event_id
             WHERE ui.is_synthetic = TRUE
@@ -298,7 +299,7 @@ def check_ranker() -> dict:
             data.append({
                 "user_id": user_id,
                 "event_id": event_id,
-                "is_contemporary": 1 if row["category"] == "Современное искусство" else 0,
+                "is_contemporary": 1 if event_is_contemporary(row) else 0,
                 "is_spb": 1 if row["city"] == "Санкт-Петербург" else 0,
                 "has_date": 1 if row["start_date"] is not None else 0,
                 "similarity": similarity,

@@ -43,6 +43,7 @@ from src.ranking.serving import (
     _source_group_key,
     classify_event_type,
     gallery_name,
+    normalize_genre,
     normalize_title,
 )
 
@@ -386,8 +387,25 @@ def _click_weight(row) -> float:
     return 0.0
 
 
-def _event_tags(category) -> list[str]:
-    """Теги события из category (через запятую/слэш/точку с запятой)."""
+_GENRE_TAGS = {
+    "современное": "Современное искусство",
+    "классика": "Классика",
+    "графика": "Графика",
+    "мемориальная": "Мемориальная",
+    "другое": "Другое",
+}
+
+
+def _event_tags(category, llm_genre=None) -> list[str]:
+    """Теги события: по llm_genre, иначе fallback из category.
+
+    Тег «Современное искусство» ставится только для llm_genre='современное';
+    пока жанр NULL (не размечен), работает старый разбор category через
+    запятую/слэш/точку с запятой.
+    """
+    genre = normalize_genre(llm_genre)
+    if genre is not None:
+        return [_GENRE_TAGS[genre]]
     result = []
     for part in (
         str(category or "").replace(";", ",").replace("/", ",").split(",")
@@ -425,7 +443,7 @@ def _load_positive_profile(user_id: int):
                 SELECT ui.action, ui.meta,
                        e.embedding AS text_vec,
                        e.image_embedding AS image_vec,
-                       e.image_url, e.summary, e.category
+                       e.image_url, e.summary, e.category, e.llm_genre
                 FROM user_interactions ui
                 JOIN events e ON e.id = ui.event_id
                 WHERE ui.user_id = :user_id
@@ -469,7 +487,7 @@ def _load_positive_profile(user_id: int):
             arr = np.asarray(image_vec, dtype=float)
             image_acc = arr * weight if image_acc is None else image_acc + arr * weight
             image_weight += weight
-        for tag in _event_tags(row.get("category")):
+        for tag in _event_tags(row.get("category"), row.get("llm_genre")):
             tag_weights[tag] = tag_weights.get(tag, 0.0) + weight
 
     text_profile = (
@@ -514,7 +532,8 @@ def _build_explanation(
         round(float(similarity), 4) if similarity is not None else None
     )
     expert_likes = int(event.get("expert_likes") or 0)
-    tags = _event_tags(event.get("category"))
+    llm_genre = normalize_genre(event.get("llm_genre"))
+    tags = _event_tags(event.get("category"), llm_genre)
     matched_tags = [tag for tag in tags if tag in profile_tags]
 
     if mode == "content_based":
@@ -550,6 +569,7 @@ def _build_explanation(
         "expert_likes": expert_likes,
         "tags": tags,
         "matched_tags": matched_tags,
+        "llm_genre": llm_genre,
         "model_version": model_version,
     }
     if ranker_score is not None:
@@ -659,7 +679,7 @@ def _fetch_candidates(
                e.vk_photo_attachment,
                e.source, e.source_id, e.raw_text, e.published_at,
                e.image_start_date, e.image_end_date, e.image_dates_text,
-               e.llm_event_type,
+               e.llm_event_type, e.llm_genre,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes
         FROM events e
@@ -832,7 +852,7 @@ def _merge_collaborative_candidates(
                    e.vk_photo_attachment,
                    e.source, e.source_id, e.raw_text, e.published_at,
                    e.image_start_date, e.image_end_date, e.image_dates_text,
-                   e.llm_event_type,
+                   e.llm_event_type, e.llm_genre,
                    NULL::double precision AS similarity,
                    0 AS expert_likes
             FROM events e
@@ -979,7 +999,7 @@ def explain_event(
                {_EFFECTIVE_CITY_SQL} AS city,
                e.address, e.start_date, e.end_date, e.image_url,
                e.source, e.source_id, e.image_start_date, e.image_end_date,
-               e.llm_event_type,
+               e.llm_event_type, e.llm_genre,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes
         FROM events e
