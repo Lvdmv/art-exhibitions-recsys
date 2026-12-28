@@ -1335,9 +1335,23 @@ async def start_handler(message: Message):
         Callback("⭐ Избранное", payload={"action": "favorites"}),
         color=KeyboardButtonColor.SECONDARY,
     )
+    keyboard.add(
+        Callback("⚙️ Интересы", payload={"action": "tags"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    start_text = (
+        "Привет! Здесь выставки, которые идут сейчас или ещё не закончились.\n"
+        "\n"
+        "Как пользоваться:\n"
+        "🎨 Актуальные выставки — лента\n"
+        "➡️ Далее — следующая\n"
+        "❤️/👎 — нравится / не нравится (улучшает рекомендации)\n"
+        "⭐ — в избранное; ⭐ Избранное — список сохранённых\n"
+        "⚙️ Интересы — выбрать теги\n"
+        "🔍 Почему? — почему эта выставка; 🔄 Обновить — пересчитать ленту"
+    )
     await message.answer(
-        "Привет! Здесь можно посмотреть выставки, которые идут сейчас "
-        "или ещё не закончились.",
+        start_text,
         keyboard=keyboard.get_json(),
         random_id=_rand_id(),
     )
