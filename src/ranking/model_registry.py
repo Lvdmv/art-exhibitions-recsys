@@ -177,6 +177,7 @@ def record_version(metadata: dict) -> dict:
         "llm_weight": metadata.get("llm_weight"),
         "llm_cap_ratio": metadata.get("llm_cap_ratio"),
         "features": metadata.get("features"),
+        "feature_importance": metadata.get("feature_importance"),
         "catboost_params": metadata.get("catboost_params"),
         "splits": metadata.get("splits"),
         "metrics": metadata.get("metrics"),
