@@ -28,6 +28,7 @@ from vkbottle import (
     Keyboard,
     KeyboardButtonColor,
     OpenLink,
+    Text,
 )
 from vkbottle.bot import Bot, Message, MessageEvent
 
@@ -42,6 +43,13 @@ from src.favorites import (
     toggle_favorite,
 )
 from src.feedback import log_interaction
+from src.user_tags import (
+    TAG_OPTIONS,
+    clear_user_tags,
+    get_user_tags,
+    normalize_tag,
+    set_user_tags,
+)
 from src.ranking.feed import (
     explain_event,
     get_event_announce,
@@ -70,6 +78,9 @@ PHOTO_TIMEOUT = 2.5
 
 # peer_id -> {"shown": set[int], "lock": asyncio.Lock}
 user_state: dict[int, dict] = {}
+
+# Несохранённый выбор в меню «⚙️ Интересы»: user_id -> set тегов.
+tag_menu_selection: dict[int, set[str]] = {}
 
 # Дедупликация входящих: peer_id -> {message_id: timestamp}
 _processed_messages: dict[int, dict[int, float]] = defaultdict(dict)
@@ -518,6 +529,20 @@ def format_explanation(meta: dict) -> str:
         )
     else:
         lines.append("Теги: нет")
+    user_tags = meta.get("user_tags") or []
+    matched_interests = meta.get("matched_user_tags") or []
+    if user_tags:
+        lines.append(
+            "Ваши интересы: "
+            + ", ".join(f"#{tag}" for tag in user_tags)
+        )
+        if matched_interests:
+            lines.append(
+                "Совпали интересы: "
+                + ", ".join(f"#{tag}" for tag in matched_interests)
+            )
+        else:
+            lines.append("Совпадений с интересами нет")
     lines.append(f"Ранкер: {meta.get('model_version') or 'baseline'}")
     event_type = meta.get("event_type")
     if event_type:
@@ -598,6 +623,24 @@ def _refresh_keyboard() -> str:
     )
     keyboard.add(
         Callback("⭐ Избранное", payload={"action": "favorites"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    return keyboard.get_json()
+
+
+def _reply_keyboard() -> str:
+    """Постоянная нижняя reply-клавиатура: Показать ещё / Избранное / Интересы."""
+    keyboard = Keyboard(one_time=False, inline=False)
+    keyboard.add(
+        Text("Показать ещё", payload={"action": "more"}),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.add(
+        Text("⭐ Избранное", payload={"action": "favorites"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    keyboard.add(
+        Text("⚙️ Интересы", payload={"action": "tags"}),
         color=KeyboardButtonColor.SECONDARY,
     )
     return keyboard.get_json()
@@ -959,9 +1002,15 @@ async def _send_announce(target, event_id: int, info: dict | None) -> None:
     title = _clean_title(info.get("title"))
     url = info.get("url")
     if url:
-        await _send_to(peer_id, f"🔗 {title}\n{url}")
+        await _send_to(
+            peer_id, f"🔗 {title}\n{url}", keyboard=_reply_keyboard()
+        )
     else:
-        await _send_to(peer_id, f"🔗 {title}\nСсылка недоступна")
+        await _send_to(
+            peer_id,
+            f"🔗 {title}\nСсылка недоступна",
+            keyboard=_reply_keyboard(),
+        )
 
 
 async def _handle_like(target, payload: dict) -> None:
@@ -1095,6 +1144,180 @@ async def _send_favorites(
     await _send_to(peer_id, text_content, keyboard=keyboard)
 
 
+# --- Интересы (теги в user_tags) ---
+
+
+def _tag_menu_text(selected: set[str], note: str | None = None) -> str:
+    lines = [
+        "⚙️ Интересы",
+        "Выберите темы — подходящие выставки будут выше в подборке, "
+        "остальные останутся в ленте.",
+    ]
+    if selected:
+        lines.append(
+            "Выбрано: " + " ".join(f"#{tag}" for tag in sorted(selected))
+        )
+    else:
+        lines.append("Пока ничего не выбрано.")
+    text_content = "\n".join(lines)
+    if note:
+        text_content = f"{note}\n\n{text_content}"
+    return text_content
+
+
+def _tag_menu_keyboard(selected: set[str]) -> str:
+    keyboard = Keyboard(one_time=False, inline=True)
+    for idx, tag in enumerate(TAG_OPTIONS):
+        if idx and idx % 2 == 0:
+            keyboard.row()
+        is_selected = tag in selected
+        keyboard.add(
+            Callback(
+                f"{'✅ ' if is_selected else ''}#{tag}",
+                payload={"action": "tags_toggle", "tag": tag},
+            ),
+            color=(
+                KeyboardButtonColor.POSITIVE
+                if is_selected
+                else KeyboardButtonColor.SECONDARY
+            ),
+        )
+    keyboard.row()
+    keyboard.add(
+        Callback("Сохранить", payload={"action": "tags_save"}),
+        color=KeyboardButtonColor.POSITIVE,
+    )
+    keyboard.add(
+        Callback("Сбросить", payload={"action": "tags_reset"}),
+        color=KeyboardButtonColor.NEGATIVE,
+    )
+    return keyboard.get_json()
+
+
+def _tags_saved_keyboard() -> str:
+    keyboard = Keyboard(one_time=False, inline=True)
+    keyboard.add(
+        Callback("🎨 Актуальные выставки", payload={"action": "show"}),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.add(
+        Callback("⚙️ Интересы", payload={"action": "tags"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    return keyboard.get_json()
+
+
+def _tags_saved_text(selected: set[str]) -> str:
+    if not selected:
+        return (
+            "✅ Интересы сохранены: теги не выбраны.\n"
+            "Подборка без тематического буста."
+        )
+    tags_text = " ".join(f"#{tag}" for tag in sorted(selected))
+    return (
+        f"✅ Интересы сохранены: {tags_text}\n"
+        "Подходящие выставки будут выше в подборке."
+    )
+
+
+async def _load_tag_selection(user_id: int) -> set[str]:
+    selected = tag_menu_selection.get(user_id)
+    if selected is None:
+        selected = await asyncio.to_thread(get_user_tags, user_id)
+    return set(selected)
+
+
+async def _invalidate_feed_queue(peer_id: int) -> None:
+    """После смены интересов следующий показ пересчитает ленту."""
+    state = user_state.get(peer_id)
+    if not state:
+        return
+    async with state["lock"]:
+        _reset_feed_state(state)
+
+
+async def _edit_tag_menu(
+    target, selected: set[str], note: str | None = None
+) -> None:
+    text_content = _tag_menu_text(selected, note=note)
+    keyboard = _tag_menu_keyboard(selected)
+    if hasattr(target, "edit_message"):
+        try:
+            await target.edit_message(
+                message=text_content, keyboard=keyboard
+            )
+            return
+        except Exception as e:
+            print(
+                f"vk_bot: не удалось обновить меню интересов ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
+    await _send_to(_peer_id_of(target), text_content, keyboard=keyboard)
+
+
+async def _send_tag_menu(target) -> None:
+    user_id = _user_id_of(target)
+    selected = await _load_tag_selection(user_id)
+    text_content = _tag_menu_text(selected)
+    keyboard = _tag_menu_keyboard(selected)
+    await _send_to(_peer_id_of(target), text_content, keyboard=keyboard)
+
+
+async def _handle_tag_toggle(event, payload: dict) -> None:
+    user_id = _user_id_of(event)
+    tag = normalize_tag(payload.get("tag"))
+    selected = await _load_tag_selection(user_id)
+    if tag in TAG_OPTIONS:
+        if tag in selected:
+            selected.discard(tag)
+        else:
+            selected.add(tag)
+        tag_menu_selection[user_id] = set(selected)
+    await _edit_tag_menu(event, selected)
+
+
+async def _handle_tags_save(event) -> None:
+    user_id = _user_id_of(event)
+    selected = await _load_tag_selection(user_id)
+    ok = await asyncio.to_thread(set_user_tags, user_id, selected)
+    if not ok:
+        await _ack_event(event, "Не получилось сохранить 🤔")
+        return
+    tag_menu_selection.pop(user_id, None)
+    await _invalidate_feed_queue(_peer_id_of(event))
+    await _ack_event(event, "Сохранено")
+    text_content = _tags_saved_text(selected)
+    keyboard = _tags_saved_keyboard()
+    if hasattr(event, "edit_message"):
+        try:
+            await event.edit_message(
+                message=text_content, keyboard=keyboard
+            )
+            return
+        except Exception as e:
+            print(
+                f"vk_bot: не удалось обновить меню интересов ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
+    await _send_to(_peer_id_of(event), text_content, keyboard=keyboard)
+
+
+async def _handle_tags_reset(event) -> None:
+    user_id = _user_id_of(event)
+    ok = await asyncio.to_thread(clear_user_tags, user_id)
+    if not ok:
+        await _ack_event(event, "Не получилось сбросить 🤔")
+        return
+    tag_menu_selection[user_id] = set()
+    await _invalidate_feed_queue(_peer_id_of(event))
+    await _ack_event(event, "Сброшено")
+    await _edit_tag_menu(
+        event, set(), note="♻️ Интересы сброшены."
+    )
+
+
 # --- Обработчики ---
 
 
@@ -1116,6 +1339,13 @@ async def start_handler(message: Message):
         "Привет! Здесь можно посмотреть выставки, которые идут сейчас "
         "или ещё не закончились.",
         keyboard=keyboard.get_json(),
+        random_id=_rand_id(),
+    )
+    await message.answer(
+        "Кнопки внизу: «Показать ещё» — следующая выставка, "
+        "«⭐ Избранное» — список избранного, "
+        "«⚙️ Интересы» — выбрать темы.",
+        keyboard=_reply_keyboard(),
         random_id=_rand_id(),
     )
 
@@ -1173,7 +1403,7 @@ async def next_handler(message: Message):
     await _send_next(message, fresh=False)
 
 
-# Совместимость со старыми кнопками «Показать ещё».
+# Кнопка нижней reply-клавиатуры «Показать ещё» (и старые кнопки action=more).
 @bot.on.message(payload_contains={"action": "more"})
 async def more_handler(message: Message):
     if _is_duplicate(message):
@@ -1296,6 +1526,16 @@ async def favorites_clear_handler(message: Message):
     await _send_favorites(message, offset=0)
 
 
+@bot.on.message(payload_contains={"action": "tags"})
+async def tags_button_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "tags", payload):
+        return
+    await _send_tag_menu(message)
+
+
 # Inline callback-кнопки VK присылают не message_new, а событие message_event.
 @bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
 async def message_event_handler(event: MessageEvent):
@@ -1356,6 +1596,24 @@ async def message_event_handler(event: MessageEvent):
         )
         return
 
+    if action == "tags":
+        await _ack_event(event)
+        await _send_tag_menu(event)
+        return
+
+    if action == "tags_toggle":
+        await _ack_event(event)
+        await _handle_tag_toggle(event, payload)
+        return
+
+    if action == "tags_save":
+        await _handle_tags_save(event)
+        return
+
+    if action == "tags_reset":
+        await _handle_tags_reset(event)
+        return
+
     if action in ("click", "read"):
         await _ack_event(event)
         await _handle_click(event, payload)
@@ -1389,7 +1647,16 @@ async def message_event_handler(event: MessageEvent):
     await _ack_event(event)
 
 
-@bot.on.message(text=["Следующая", "➡️ Далее", "Далее"])
+@bot.on.message(
+    text=[
+        "Следующая",
+        "➡️ Далее",
+        "Далее",
+        "Показать ещё",
+        "Показать еще",
+        "⬇️ Показать ещё",
+    ]
+)
 async def next_text_handler(message: Message):
     if _is_duplicate(message):
         return
@@ -1451,12 +1718,43 @@ async def favorites_clear_command(message: Message):
         "/избранное",
         "/Избранное",
         "Избранное",
+        "⭐ Избранное",
     ]
 )
 async def favorites_command(message: Message):
     if _is_duplicate(message):
         return
     await _send_favorites(message, offset=0)
+
+
+@bot.on.message(
+    text=[
+        "/tags clear",
+        "/tags Clear",
+        "/Tags clear",
+        "/Tags Clear",
+        "/теги очистить",
+    ]
+)
+async def tags_clear_command(message: Message):
+    if _is_duplicate(message):
+        return
+    user_id = _user_id_of(message)
+    await asyncio.to_thread(clear_user_tags, user_id)
+    tag_menu_selection.pop(user_id, None)
+    await _invalidate_feed_queue(_peer_id_of(message))
+    await _send_to(
+        _peer_id_of(message),
+        "♻️ Интересы сброшены. Выберите новые в «⚙️ Интересы».",
+        keyboard=_reply_keyboard(),
+    )
+
+
+@bot.on.message(text=["⚙️ Интересы", "Интересы", "/tags", "/Tags"])
+async def tags_command(message: Message):
+    if _is_duplicate(message):
+        return
+    await _send_tag_menu(message)
 
 
 if __name__ == "__main__":

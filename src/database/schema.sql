@@ -207,3 +207,14 @@ CREATE TABLE IF NOT EXISTS favorites (
 
 CREATE INDEX IF NOT EXISTS idx_favorites_user_created
     ON favorites (user_id, created_at DESC);
+
+-- Интересы пользователя (кнопка «⚙️ Интересы» в vk_bot): выбранные теги
+-- поднимают подходящие события в ленте (буст, не жёсткий фильтр).
+CREATE TABLE IF NOT EXISTS user_tags (
+    user_id    BIGINT       NOT NULL,
+    tag        VARCHAR(100) NOT NULL,
+    created_at TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, tag)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_tags_user ON user_tags (user_id);

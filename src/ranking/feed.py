@@ -46,6 +46,7 @@ from src.ranking.serving import (
     normalize_genre,
     normalize_title,
 )
+from src.user_tags import get_user_tags, match_event_tags
 
 # Эксперт, чьи лайки используются как «популярность» в cold-start.
 # Личные лайки 1602713 в глобальные предпочтения не попадают.
@@ -509,6 +510,7 @@ def _build_explanation(
     profile_tags: dict[str, float],
     city: str,
     today: date | None = None,
+    user_tags=None,
 ) -> dict:
     """Числовые причины, почему событие попало в выдачу (для «🔍 Почему?»)."""
     today = today or date.today()
@@ -535,6 +537,10 @@ def _build_explanation(
     llm_genre = normalize_genre(event.get("llm_genre"))
     tags = _event_tags(event.get("category"), llm_genre)
     matched_tags = [tag for tag in tags if tag in profile_tags]
+    selected_user_tags = sorted(
+        tag for tag in (user_tags or ()) if tag
+    )
+    matched_user_tags = match_event_tags(event, selected_user_tags)
 
     if mode == "content_based":
         score = similarity_val if similarity_val is not None else 0.0
@@ -569,6 +575,8 @@ def _build_explanation(
         "expert_likes": expert_likes,
         "tags": tags,
         "matched_tags": matched_tags,
+        "user_tags": selected_user_tags,
+        "matched_user_tags": matched_user_tags,
         "llm_genre": llm_genre,
         "model_version": model_version,
     }
@@ -962,13 +970,30 @@ def get_feed(
         city=city,
     )
     events = _demote_non_exhibition(events)
+    user_tags = get_user_tags(user_id)
+    if user_tags:
+        # Буст по интересам: события с совпавшими тегами поднимаются выше
+        # внутри своего класса (выставки/не-выставки), остальные не
+        # скрываются. Стабильная сортировка сохраняет порядок внутри групп.
+        for event in events:
+            event["interest_tags"] = match_event_tags(event, user_tags)
+        events.sort(
+            key=lambda event: (
+                _event_type_rank(event),
+                -len(event.get("interest_tags") or []),
+            )
+        )
     if limit is None:
         top_events = events
     else:
         top_events = events[: max(int(limit), 0)]
     for event in top_events:
         event["explain"] = _build_explanation(
-            event, mode, profile_tags, city
+            event,
+            mode,
+            profile_tags,
+            city,
+            user_tags=user_tags,
         )
     return {
         "mode": mode,
@@ -1030,7 +1055,10 @@ def explain_event(
     if row is None:
         return None
     event = dict(row)
-    return _build_explanation(event, mode, profile_tags, city)
+    user_tags = get_user_tags(user_id)
+    return _build_explanation(
+        event, mode, profile_tags, city, user_tags=user_tags
+    )
 
 
 def save_photo_attachment(event_id: int, attachment: str) -> None:
