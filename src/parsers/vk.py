@@ -106,11 +106,11 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
                 reached_old_posts = True
                 break  # Выходим из цикла по постам
 
-            text = post.get("text", "").strip()
-            if not text:
+            post_text = post.get("text", "").strip()
+            if not post_text:
                 continue  # пропускаем посты без текста
 
-            title = text.split("\n", 1)[0][:500]
+            title = post_text.split("\n", 1)[0][:500]
             post_id = post["id"]
             owner_id = post["owner_id"]
             image_url = None
@@ -125,7 +125,7 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
 
             # Дата начала не может быть раньше даты публикации поста
             start_date, end_date = validate_dates(
-                extract_date(text), None, post_date
+                extract_date(post_text), None, post_date
             )
 
             source_id = f"{domain}:{post_id}"
@@ -147,7 +147,7 @@ def parse_group(domain: str, count_per_page: int = 50, max_pages: int = 5):
                 "city": mapped_city,
                 "address": None,
                 "url": f"https://vk.com/{domain}?w=wall{owner_id}_{post_id}",
-                "raw_text": text,
+                "raw_text": post_text,
                 "image_url": image_url,
                 "published_at": post_date,
             })
