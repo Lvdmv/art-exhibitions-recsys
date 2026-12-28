@@ -1101,7 +1101,7 @@ async def start_handler(message: Message):
         return
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
-        Callback("🎨 Актуальные выставки", payload={"action": "show"}),
+        Callback("🚀 Старт", payload={"action": "start"}),
         color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.row()
@@ -1124,6 +1124,28 @@ async def show_handler(message: Message):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "show", payload):
+        return
+    await _send_next(message, fresh=True)
+
+
+# Кнопка «🚀 Старт» в приветствии /start (и совместимый alias action=feed):
+# показывает первую карточку ленты.
+@bot.on.message(payload_contains={"action": "start"})
+async def start_button_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "start", payload):
+        return
+    await _send_next(message, fresh=True)
+
+
+@bot.on.message(payload_contains={"action": "feed"})
+async def feed_button_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "feed", payload):
         return
     await _send_next(message, fresh=True)
 
@@ -1347,6 +1369,11 @@ async def message_event_handler(event: MessageEvent):
         return
 
     if action == "show":
+        await _ack_event(event)
+        await _send_next(event, fresh=True)
+        return
+
+    if action in ("start", "feed"):
         await _ack_event(event)
         await _send_next(event, fresh=True)
         return
