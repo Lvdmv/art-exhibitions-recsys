@@ -1104,7 +1104,7 @@ async def start_handler(message: Message):
         return
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
-        Callback("🚀 Старт", payload={"action": "start"}),
+        Callback("🎨 Актуальные выставки", payload={"action": "show"}),
         color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.row()
@@ -1131,8 +1131,8 @@ async def show_handler(message: Message):
     await _send_next(message, fresh=True)
 
 
-# Кнопка «🚀 Старт» в приветствии /start (и совместимый alias action=feed):
-# показывает первую карточку ленты.
+# Совместимость со старыми сообщениями, где в /start была кнопка «🚀 Старт»
+# (action=start) или alias action=feed: показывает первую карточку ленты.
 @bot.on.message(payload_contains={"action": "start"})
 async def start_button_handler(message: Message):
     if _is_duplicate(message):

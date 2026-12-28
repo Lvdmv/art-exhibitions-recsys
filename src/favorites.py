@@ -14,7 +14,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.database.db import engine
 
-FAVORITES_PAGE_SIZE = 10
+# VK inline-клавиатура — не больше 10 кнопок на сообщение. На один элемент
+# списка нужны 2 кнопки («Убрать» + «Подробнее»), плюс «Показать ещё» и
+# «Очистить избранное»: 4 * 2 + 2 = 10. При 10 элементах на странице было бы
+# 22 кнопки, и VK отвечал VKAPIError 911 «keyboard contains too much buttons».
+FAVORITES_PAGE_SIZE = 4
 
 
 def is_past_event(event: dict, today: date | None = None) -> bool:

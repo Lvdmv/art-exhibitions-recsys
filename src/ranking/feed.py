@@ -722,11 +722,18 @@ def _fetch_candidates(
     events = _annotate_and_filter_event_types(events)
     # Те же ступени дедупликации, что и в serving.get_actual_events(),
     # плюс fuzzy-схлопывание одной выставки одного художника в галерее.
-    # Дедуп идёт по всему пулу: если показан/открыт один дубль, вся его
-    # группа исчезает из следующих батчей.
-    events = _dedupe_titles_excluding(events, exclude_set)
-    events = _dedupe_referenced_posts_excluding(events, exclude_set)
-    events = dedupe_same_artist(events, exclude_set)
+    # Дедуп считаем по всему пулу без учёта exclude_set, а затем убираем
+    # ровно исключённые id: иначе взаимодействие с одним дублем скрывало
+    # бы всю группу и очередь «Далее» обрывалась бы раньше конца пула
+    # (должно оставаться pool - like/skip, view/click остаются в пуле).
+    events = _dedupe_titles_excluding(events, set())
+    events = _dedupe_referenced_posts_excluding(events, set())
+    events = dedupe_same_artist(events, set())
+    events = [
+        event
+        for event in events
+        if int(event["id"]) not in exclude_set
+    ]
 
     if mode == "content_based":
         events.sort(
