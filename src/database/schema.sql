@@ -138,3 +138,16 @@ CREATE TABLE IF NOT EXISTS synthetic_users (
     model      VARCHAR(200),
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Избранное пользователя (кнопка «⭐ В избранное» в боте выдачи).
+-- Отдельная таблица: favorite НЕ входит в профиль/популярность/ранкер,
+-- user_interactions и events для него не изменяются.
+CREATE TABLE IF NOT EXISTS favorites (
+    user_id    BIGINT    NOT NULL,
+    event_id   INTEGER   NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_favorites_user_created
+    ON favorites (user_id, created_at DESC);

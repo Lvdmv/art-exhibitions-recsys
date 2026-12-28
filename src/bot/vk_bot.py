@@ -27,9 +27,19 @@ from vkbottle import (
     GroupEventType,
     Keyboard,
     KeyboardButtonColor,
+    OpenLink,
 )
 from vkbottle.bot import Bot, Message, MessageEvent
 
+from src.favorites import (
+    FAVORITES_PAGE_SIZE,
+    clear_favorites,
+    count_favorites,
+    is_past_event,
+    list_favorites,
+    remove_favorite,
+    toggle_favorite,
+)
 from src.feedback import log_interaction
 from src.ranking.feed import (
     explain_event,
@@ -189,12 +199,28 @@ def _get_state(peer_id: int) -> dict:
     if state is None:
         state = {
             "shown": set(),
+            # сессионная очередь/исключения и кэш объяснений показа
+            "queue": [],
+            "exclude_ids": set(),
             "lock": asyncio.Lock(),
             # event_id -> объяснение/метрики показа (для логов и «Почему?»)
             "event_meta": {},
+            "last_refresh_at": None,
         }
         user_state[peer_id] = state
     return state
+
+
+def _reset_feed_state(state: dict) -> None:
+    """Полный сброс сессионной выдачи для «🔄 Обновить».
+
+    Сбрасываются очередь, показанные id, exclude_ids и кэш метрик показа:
+    следующая карточка строится заново с топ-1 по актуальному профилю.
+    """
+    state["shown"] = set()
+    state["queue"] = []
+    state["exclude_ids"] = set()
+    state["event_meta"] = {}
 
 
 # --- Загрузка афиши в VK ---
@@ -489,7 +515,7 @@ def format_explanation(meta: dict) -> str:
 
 
 def _card_keyboard(event_id: int) -> str:
-    # В inline-клавиатуре VK допустимы только callback-кнопки.
+    # В inline-клавиатуре VK допустимы только callback/open_link-кнопки.
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
         Callback(
@@ -514,8 +540,18 @@ def _card_keyboard(event_id: int) -> str:
     )
     keyboard.row()
     keyboard.add(
-        Callback("➡️ Далее", payload={"action": "next"}),
-        color=KeyboardButtonColor.PRIMARY,
+        Callback(
+            "⭐ В избранное",
+            payload={"action": "favorite", "event_id": event_id},
+        ),
+        color=KeyboardButtonColor.POSITIVE,
+    )
+    keyboard.add(
+        Callback(
+            "⭐ Избранное",
+            payload={"action": "favorites"},
+        ),
+        color=KeyboardButtonColor.SECONDARY,
     )
     keyboard.add(
         Callback(
@@ -523,6 +559,11 @@ def _card_keyboard(event_id: int) -> str:
             payload={"action": "why", "event_id": event_id},
         ),
         color=KeyboardButtonColor.SECONDARY,
+    )
+    keyboard.row()
+    keyboard.add(
+        Callback("➡️ Далее", payload={"action": "next"}),
+        color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
         Callback("🔄", payload={"action": "refresh"}),
@@ -537,6 +578,109 @@ def _refresh_keyboard() -> str:
         Callback("🔄 Обновить", payload={"action": "refresh"}),
         color=KeyboardButtonColor.SECONDARY,
     )
+    keyboard.add(
+        Callback("⭐ Избранное", payload={"action": "favorites"}),
+        color=KeyboardButtonColor.SECONDARY,
+    )
+    return keyboard.get_json()
+
+
+def _favorites_empty_keyboard() -> str:
+    keyboard = Keyboard(one_time=False, inline=True)
+    keyboard.add(
+        Callback(
+            "🎨 Актуальные выставки",
+            payload={"action": "show"},
+        ),
+        color=KeyboardButtonColor.PRIMARY,
+    )
+    return keyboard.get_json()
+
+
+def format_favorites_item(
+    event: dict, index: int, today: date | None = None
+) -> str:
+    """Одна строка списка избранного (без фото): место, даты, ссылка."""
+    lines = [f"{index}. 🖼️ {_clean_title(event.get('title'))}"]
+    place = gallery_name(event)
+    address = str(event.get("address") or "").strip()
+    if address:
+        place = f"{place} — {address}"
+    elif event.get("city"):
+        place = f"{place}, {event['city']}"
+    if place:
+        lines.append(f"📍 {place}")
+
+    dates = format_card_dates(event, today)
+    if is_past_event(event, today):
+        dates = f"{dates} (прошло)" if dates else "прошло"
+    if dates:
+        lines.append(f"📅 {dates}")
+
+    url = str(event.get("url") or "").strip()
+    lines.append(f"🔗 {url}" if url else "🔗 Ссылка недоступна")
+    return "\n".join(lines)
+
+
+def format_favorites_page(
+    items: list[dict],
+    offset: int = 0,
+    total: int | None = None,
+    today: date | None = None,
+) -> str:
+    """Текст страницы «Моего избранного» (без фотографий)."""
+    total = len(items) if total is None else total
+    page = offset // FAVORITES_PAGE_SIZE + 1
+    blocks = [f"⭐ Избранное ({total}) · стр. {page}"]
+    for idx, item in enumerate(items, start=offset + 1):
+        blocks.append(format_favorites_item(item, idx, today))
+    return "\n\n".join(blocks)
+
+
+def _favorites_keyboard(
+    items: list[dict],
+    offset: int,
+    has_more: bool,
+    total: int,
+) -> str:
+    """Inline-кнопки страницы избранного: удалить / ссылка / ещё / очистить."""
+    keyboard = Keyboard(one_time=False, inline=True)
+    for idx, item in enumerate(items, start=offset + 1):
+        event_id = int(item.get("event_id") or item.get("id"))
+        keyboard.add(
+            Callback(
+                f"🗑 Убрать {idx}",
+                payload={
+                    "action": "favorite_remove",
+                    "event_id": event_id,
+                    "offset": offset,
+                },
+            ),
+            color=KeyboardButtonColor.NEGATIVE,
+        )
+        url = str(item.get("url") or "").strip()
+        if url:
+            keyboard.add(OpenLink(url, "🔗 Подробнее"))
+        keyboard.row()
+    if has_more:
+        keyboard.add(
+            Callback(
+                "⬇️ Показать ещё",
+                payload={
+                    "action": "favorites_more",
+                    "offset": offset + FAVORITES_PAGE_SIZE,
+                },
+            ),
+            color=KeyboardButtonColor.PRIMARY,
+        )
+    if total:
+        keyboard.add(
+            Callback(
+                "🧹 Очистить избранное",
+                payload={"action": "favorites_clear"},
+            ),
+            color=KeyboardButtonColor.NEGATIVE,
+        )
     return keyboard.get_json()
 
 
@@ -671,17 +815,30 @@ async def _send_next(target, fresh: bool = False) -> None:
 
     async with state["lock"]:
         if fresh:
-            state["shown"] = set()
+            _reset_feed_state(state)
+            state["last_refresh_at"] = datetime.now()
+            print(
+                f"vk_bot: обновление выдачи peer={peer_id} — очередь, "
+                f"shown и exclude_ids сброшены, полный пересчёт get_feed",
+                flush=True,
+            )
 
         t_feed = time.perf_counter()
         result = await asyncio.to_thread(
             get_feed,
             user_id,
             limit=1,
-            exclude_ids=state["shown"],
+            exclude_ids=set(state["shown"]) | set(state["exclude_ids"]),
         )
         feed_dt = time.perf_counter() - t_feed
         events = result["events"]
+        if fresh:
+            print(
+                f"vk_bot: пересчёт peer={peer_id}: режим={result.get('mode')} "
+                f"кандидатов={result.get('total_candidates')} "
+                f"топ={events[0]['id'] if events else 'нет'}",
+                flush=True,
+            )
         if not events:
             text_content = (
                 "Сейчас актуальных выставок нет."
@@ -829,6 +986,81 @@ async def _send_why(target, payload: dict) -> None:
     await _send_to(_peer_id_of(target), format_explanation(meta))
 
 
+# --- Избранное (отдельная таблица favorites) ---
+
+
+def _offset_from_payload(payload: dict) -> int:
+    try:
+        offset = int(payload.get("offset", 0))
+    except (TypeError, ValueError):
+        offset = 0
+    return max(0, offset)
+
+
+async def _toggle_favorite_for(target, payload: dict) -> bool | None:
+    """Toggle избранного по payload; None — если event_id некорректен/ошибка."""
+    event_id = _event_id_from_payload(payload)
+    if event_id is None:
+        return None
+    return await asyncio.to_thread(
+        toggle_favorite, _user_id_of(target), event_id
+    )
+
+
+async def _build_favorites_view(
+    user_id: int, offset: int
+) -> tuple[str, str]:
+    """Текст и клавиатура страницы избранного (без фото)."""
+    total = await asyncio.to_thread(count_favorites, user_id)
+    if total <= 0:
+        return (
+            "⭐ В избранном пока ничего нет\n"
+            "Нажмите «⭐ В избранное» в карточке выставки.",
+            _favorites_empty_keyboard(),
+        )
+    offset = max(0, int(offset))
+    if offset >= total:
+        offset = max(
+            0,
+            ((total - 1) // FAVORITES_PAGE_SIZE) * FAVORITES_PAGE_SIZE,
+        )
+    items = await asyncio.to_thread(
+        list_favorites, user_id, FAVORITES_PAGE_SIZE, offset
+    )
+    if not items:
+        return (
+            "⭐ В избранном пока ничего нет\n"
+            "Нажмите «⭐ В избранное» в карточке выставки.",
+            _favorites_empty_keyboard(),
+        )
+    text_content = format_favorites_page(items, offset, total)
+    has_more = offset + len(items) < total
+    keyboard = _favorites_keyboard(items, offset, has_more, total)
+    return text_content, keyboard
+
+
+async def _send_favorites(
+    target, offset: int = 0, edit: bool = False
+) -> None:
+    """Отправляет (или обновляет) список «Моё избранное» без картинок."""
+    peer_id = _peer_id_of(target)
+    user_id = _user_id_of(target)
+    text_content, keyboard = await _build_favorites_view(user_id, offset)
+    if edit and hasattr(target, "edit_message"):
+        try:
+            await target.edit_message(
+                message=text_content, keyboard=keyboard
+            )
+            return
+        except Exception as e:
+            print(
+                f"vk_bot: не удалось обновить сообщение избранного ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
+    await _send_to(peer_id, text_content, keyboard=keyboard)
+
+
 # --- Обработчики ---
 
 
@@ -840,6 +1072,11 @@ async def start_handler(message: Message):
     keyboard.add(
         Callback("🎨 Актуальные выставки", payload={"action": "show"}),
         color=KeyboardButtonColor.PRIMARY,
+    )
+    keyboard.row()
+    keyboard.add(
+        Callback("⭐ Избранное", payload={"action": "favorites"}),
+        color=KeyboardButtonColor.SECONDARY,
     )
     await message.answer(
         "Привет! Здесь можно посмотреть выставки, которые идут сейчас "
@@ -934,6 +1171,75 @@ async def read_handler(message: Message):
     await _handle_click(message, payload)
 
 
+@bot.on.message(payload_contains={"action": "favorite"})
+async def favorite_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "favorite", payload):
+        return
+    new_state = await _toggle_favorite_for(message, payload)
+    if new_state is None:
+        await _send_to(
+            _peer_id_of(message),
+            "Не получилось обновить избранное 🤔",
+        )
+    elif new_state:
+        await _send_to(_peer_id_of(message), "⭐")
+    else:
+        await _send_to(_peer_id_of(message), "☆")
+
+
+@bot.on.message(payload_contains={"action": "favorite_remove"})
+async def favorite_remove_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "favorite_remove", payload):
+        return
+    event_id = _event_id_from_payload(payload)
+    if event_id is not None:
+        await asyncio.to_thread(
+            remove_favorite, _user_id_of(message), event_id
+        )
+    await _send_favorites(
+        message, offset=_offset_from_payload(payload), edit=False
+    )
+
+
+@bot.on.message(payload_contains={"action": "favorites"})
+async def favorites_list_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "favorites", payload):
+        return
+    await _send_favorites(message, offset=0)
+
+
+@bot.on.message(payload_contains={"action": "favorites_more"})
+async def favorites_more_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "favorites_more", payload):
+        return
+    await _send_favorites(
+        message, offset=_offset_from_payload(payload)
+    )
+
+
+@bot.on.message(payload_contains={"action": "favorites_clear"})
+async def favorites_clear_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    payload = _payload_of(message)
+    if _is_duplicate_action(message, "favorites_clear", payload):
+        return
+    await asyncio.to_thread(clear_favorites, _user_id_of(message))
+    await _send_favorites(message, offset=0)
+
+
 # Inline callback-кнопки VK присылают не message_new, а событие message_event.
 @bot.on.raw_event(GroupEventType.MESSAGE_EVENT, dataclass=MessageEvent)
 async def message_event_handler(event: MessageEvent):
@@ -950,6 +1256,48 @@ async def message_event_handler(event: MessageEvent):
     if action == "skip":
         await _ack_event(event, "👎")
         await _handle_skip(event, payload)
+        return
+
+    if action == "favorite":
+        new_state = await _toggle_favorite_for(event, payload)
+        if new_state is None:
+            await _ack_event(event, "Не получилось 🤔")
+        elif new_state:
+            await _ack_event(event, "⭐")
+        else:
+            await _ack_event(event, "☆")
+        return
+
+    if action in ("favorites",):
+        await _ack_event(event)
+        await _send_favorites(event, offset=0)
+        return
+
+    if action == "favorites_more":
+        await _ack_event(event)
+        await _send_favorites(
+            event, offset=_offset_from_payload(payload)
+        )
+        return
+
+    if action == "favorites_clear":
+        await _ack_event(event)
+        await asyncio.to_thread(clear_favorites, _user_id_of(event))
+        await _send_favorites(event, offset=0, edit=True)
+        return
+
+    if action == "favorite_remove":
+        event_id = _event_id_from_payload(payload)
+        if event_id is not None:
+            await asyncio.to_thread(
+                remove_favorite, _user_id_of(event), event_id
+            )
+        await _ack_event(event, "Убрано")
+        await _send_favorites(
+            event,
+            offset=_offset_from_payload(payload),
+            edit=True,
+        )
         return
 
     if action in ("click", "read"):
@@ -998,6 +1346,32 @@ async def refresh_text_handler(message: Message):
     if _is_duplicate_action(message, "refresh", {}):
         return
     await _send_next(message, fresh=True)
+
+
+@bot.on.message(
+    text=[
+        "/favorites clear",
+        "/favorites Clear",
+        "/Favorites clear",
+        "/Favorites Clear",
+        "/избранное очистить",
+        "/избранное убрать",
+    ]
+)
+async def favorites_clear_command(message: Message):
+    if _is_duplicate(message):
+        return
+    await asyncio.to_thread(clear_favorites, _user_id_of(message))
+    await _send_favorites(message, offset=0)
+
+
+@bot.on.message(
+    text=["/favorites", "/Favorites", "/избранное", "/Избранное"]
+)
+async def favorites_command(message: Message):
+    if _is_duplicate(message):
+        return
+    await _send_favorites(message, offset=0)
 
 
 if __name__ == "__main__":
