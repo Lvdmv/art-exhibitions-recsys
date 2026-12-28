@@ -23,6 +23,8 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.database.db import engine
 from galleries_config import VK_GROUP_CITIES
 from config import (
+    FEED_SKIP_COOLDOWN_DAYS,
+    FEED_VIEW_COOLDOWN_DAYS,
     SYNTHETIC_SOURCE,
     SYNTHETIC_USER_ID_MAX,
     SYNTHETIC_USER_ID_MIN,
@@ -58,6 +60,35 @@ EXPERT_USER_ID = 313006830
 PROFILE_SOURCE = "vk_bot"
 
 DEFAULT_CITY = "Санкт-Петербург"
+
+# Типы лент vk_bot:
+#   for_you — все актуальные события: неоценённые выше, затем like,
+#             view/click понижены (cooldown), skip скрыт на cooldown и потом
+#             в самом низу; лента не пустеет;
+#   new     — только неоценённые (без like/skip); если их 0 — fallback на
+#             for_you, чтобы не отдавать пустую ленту;
+#   legacy  — прежнее поведение get_feed(include_seen=False): исключить все,
+#             с которыми были любые действия.
+FEED_TYPE_FOR_YOU = "for_you"
+FEED_TYPE_NEW = "new"
+FEED_TYPE_LEGACY = "legacy"
+
+# Приоритеты событий в ленте «Для вас» (меньше — выше).
+FEED_BUCKET_NEW = "new"              # неоценённое, без view/click
+FEED_BUCKET_SEEN = "seen"            # неоценённое, но недавно view/click
+FEED_BUCKET_LIKED = "liked"          # like (не исключаем, показываем ниже)
+FEED_BUCKET_SKIPPED = "skipped"      # skip старше cooldown — в самом низу
+FEED_BUCKET_SKIPPED_RECENT = "skipped_recent"  # skip в cooldown — fallback
+_BUCKET_TIER = {
+    FEED_BUCKET_NEW: 0,
+    FEED_BUCKET_SEEN: 1,
+    FEED_BUCKET_LIKED: 2,
+    FEED_BUCKET_SKIPPED: 3,
+    FEED_BUCKET_SKIPPED_RECENT: 4,
+}
+
+# Размер страницы списка «Понравившиеся» (как у избранного).
+LIKED_PAGE_SIZE = 4
 
 
 def _sql_quote(value) -> str:
@@ -504,6 +535,87 @@ def _load_positive_profile(user_id: int):
     return meaningful > 0, text_profile, image_profile, tag_weights
 
 
+def _load_user_action_states(user_id: int) -> dict[int, dict[str, float]]:
+    """event_id -> {action: возраст действия в днях} для ленты.
+
+    Берём последнее действие каждого типа (view/click/like/skip) из
+    user_interactions. Возраст считаем на стороне БД, чтобы не зависеть от
+    часового пояса контейнера/сессии.
+    """
+    synthetic = _is_synthetic_user(user_id)
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("""
+                    SELECT ui.event_id, ui.action,
+                           EXTRACT(EPOCH FROM (
+                               CURRENT_TIMESTAMP - MAX(ui.created_at)
+                           )) / 86400.0 AS age_days
+                    FROM user_interactions ui
+                    WHERE ui.user_id = :user_id
+                      AND ui.is_synthetic = :is_synthetic
+                      AND ui.action IN ('view', 'click', 'like', 'skip')
+                    GROUP BY ui.event_id, ui.action
+                """),
+                {
+                    "user_id": int(user_id),
+                    "is_synthetic": synthetic,
+                },
+            ).all()
+    except SQLAlchemyError as e:
+        print(f"feed: не удалось прочитать действия user={user_id}: {e}")
+        return {}
+    states: dict[int, dict[str, float]] = defaultdict(dict)
+    for event_id, action, age_days in rows:
+        try:
+            age = float(age_days) if age_days is not None else 1e9
+        except (TypeError, ValueError):
+            age = 1e9
+        states[int(event_id)][str(action)] = max(age, 0.0)
+    return states
+
+
+def _classify_feed_bucket(
+    actions: dict[str, float] | None,
+    skip_cooldown_days: float = FEED_SKIP_COOLDOWN_DAYS,
+    view_cooldown_days: float = FEED_VIEW_COOLDOWN_DAYS,
+) -> str:
+    """Класс события для ранжирования ленты (см. _BUCKET_TIER).
+
+    Учитывается последнее из like/skip (если есть оба — побеждает более
+    свежее). view/click без like/skip понижают событие только на время
+    cooldown, потом оно снова считается неоценённым.
+    """
+    if not actions:
+        return FEED_BUCKET_NEW
+    has_like = "like" in actions
+    has_skip = "skip" in actions
+    if has_like and has_skip:
+        rated_action = (
+            "like" if actions["like"] <= actions["skip"] else "skip"
+        )
+    elif has_like:
+        rated_action = "like"
+    elif has_skip:
+        rated_action = "skip"
+    else:
+        rated_action = None
+    if rated_action == "like":
+        return FEED_BUCKET_LIKED
+    if rated_action == "skip":
+        if actions.get("skip", 1e9) < float(skip_cooldown_days):
+            return FEED_BUCKET_SKIPPED_RECENT
+        return FEED_BUCKET_SKIPPED
+    view_ages = [
+        actions[action]
+        for action in ("view", "click")
+        if action in actions
+    ]
+    if view_ages and min(view_ages) < float(view_cooldown_days):
+        return FEED_BUCKET_SEEN
+    return FEED_BUCKET_NEW
+
+
 def _build_explanation(
     event,
     mode: str,
@@ -511,6 +623,8 @@ def _build_explanation(
     city: str,
     today: date | None = None,
     user_tags=None,
+    feed_type: str | None = None,
+    feed_bucket: str | None = None,
 ) -> dict:
     """Числовые причины, почему событие попало в выдачу (для «🔍 Почему?»)."""
     today = today or date.today()
@@ -580,6 +694,10 @@ def _build_explanation(
         "llm_genre": llm_genre,
         "model_version": model_version,
     }
+    if feed_type is not None:
+        result["feed_type"] = feed_type
+    if feed_bucket is not None:
+        result["feed_bucket"] = feed_bucket
     if ranker_score is not None:
         result["ranker_score"] = ranker_score
     return result
@@ -732,8 +850,9 @@ def _fetch_candidates(
     # плюс fuzzy-схлопывание одной выставки одного художника в галерее.
     # Дедуп считаем по всему пулу без учёта exclude_set, а затем убираем
     # ровно исключённые id: иначе взаимодействие с одним дублем скрывало
-    # бы всю группу и очередь «Далее» обрывалась бы раньше конца пула
-    # (должно оставаться pool - like/skip, view/click остаются в пуле).
+    # бы всю группу и очередь «Далее» обрывалась бы раньше конца пула.
+    # В «Для вас»/«Новом» exclude_set обычно пуст (действия применяются
+    # приоритетами ниже), в legacy — как раньше.
     events = _dedupe_titles_excluding(events, set())
     events = _dedupe_referenced_posts_excluding(events, set())
     events = dedupe_same_artist(events, set())
@@ -918,25 +1037,58 @@ def _merge_collaborative_candidates(
         return events
 
 
+def _resolve_feed_type(feed_type, include_seen: bool) -> str:
+    if feed_type is None:
+        return FEED_TYPE_FOR_YOU if include_seen else FEED_TYPE_LEGACY
+    value = str(feed_type).strip().lower()
+    aliases = {
+        "for_you": FEED_TYPE_FOR_YOU,
+        "for-you": FEED_TYPE_FOR_YOU,
+        "foryou": FEED_TYPE_FOR_YOU,
+        "all": FEED_TYPE_FOR_YOU,
+        "для вас": FEED_TYPE_FOR_YOU,
+        "все": FEED_TYPE_FOR_YOU,
+        "new": FEED_TYPE_NEW,
+        "unrated": FEED_TYPE_NEW,
+        "новое": FEED_TYPE_NEW,
+        "неоценённые": FEED_TYPE_NEW,
+        "неоцененные": FEED_TYPE_NEW,
+        "legacy": FEED_TYPE_LEGACY,
+    }
+    if value in aliases:
+        return aliases[value]
+    return FEED_TYPE_FOR_YOU if include_seen else FEED_TYPE_LEGACY
+
+
 def get_feed(
     user_id: int,
     limit: int = 5,
     exclude_ids=(),
     city: str = DEFAULT_CITY,
     include_seen: bool = False,
+    feed_type: str | None = None,
 ) -> dict:
-    """Персональная подборка: {"mode": ..., "events": [...]}.
+    """Персональная подборка: {"mode": ..., "events": [...], ...}.
 
     limit=None — вернуть весь отсортированный пул (бот кэширует его в
-    сессионную очередь и листает «➡️ Далее» без повторов до конца).
+    сессионную очередь и листает «➡️ Далее»/«Показать ещё» без повторов
+    до конца, затем пересобирает заново — лента не пустеет).
 
-    include_seen=False — исключаются все события, с которыми у пользователя
-    были любые действия (view/click/like/skip), плюс exclude_ids.
-    include_seen=True — ранее просмотренные/открытые (view/click) события
-    остаются в пуле, исключаются только размеченные like/skip (и переданные
-    exclude_ids). Бот использует include_seen=True и для «Обновить», и для
-    полной очереди «Далее» (без повторов в сессии).
+    feed_type:
+      * "for_you" (по умолчанию при include_seen=True) — все события пула,
+        отсортированы по приоритету: неоценённые (без view/click) выше,
+        недавние view/click понижены (cooldown), like не исключаются и идут
+        ниже, skip скрыт на FEED_SKIP_COOLDOWN_DAYS дней (потом — в самом
+        низу). Если все события недавно пропущены — они всё равно вернутся,
+        чтобы лента не была пустой;
+      * "new" — только неоценённые (без like/skip, view/click понижены);
+        если их 0 — fallback на "for_you" (в результате fallback_from="new");
+      * "legacy" (include_seen=False) — прежнее поведение: исключаются все
+        события, с которыми были любые действия (view/click/like/skip).
     """
+    feed_type = _resolve_feed_type(feed_type, include_seen)
+    legacy = feed_type == FEED_TYPE_LEGACY
+
     has_positive, text_profile, image_profile, profile_tags = (
         _load_positive_profile(user_id)
     )
@@ -946,12 +1098,12 @@ def get_feed(
         text_profile = None
         image_profile = None
 
-    if include_seen:
-        exclude = _load_interacted_event_ids(
-            user_id, actions=("like", "skip")
-        )
-    else:
+    if legacy:
         exclude = _load_interacted_event_ids(user_id)
+    else:
+        # В «Для вас»/«Новом» ничего не исключаем по действиям навсегда:
+        # skip/view/click/like применяются как приоритеты ниже.
+        exclude = set()
     exclude.update(int(i) for i in exclude_ids)
 
     mode, events = _fetch_candidates(
@@ -971,18 +1123,64 @@ def get_feed(
     )
     events = _demote_non_exhibition(events)
     user_tags = get_user_tags(user_id)
-    if user_tags:
-        # Буст по интересам: события с совпавшими тегами поднимаются выше
-        # внутри своего класса (выставки/не-выставки), остальные не
-        # скрываются. Стабильная сортировка сохраняет порядок внутри групп.
+    fallback_from = None
+
+    if legacy:
+        if user_tags:
+            for event in events:
+                event["interest_tags"] = match_event_tags(event, user_tags)
+            events.sort(
+                key=lambda event: (
+                    _event_type_rank(event),
+                    -len(event.get("interest_tags") or []),
+                )
+            )
+    else:
+        action_states = _load_user_action_states(user_id)
         for event in events:
-            event["interest_tags"] = match_event_tags(event, user_tags)
+            actions = action_states.get(int(event["id"]))
+            event["feed_bucket"] = _classify_feed_bucket(actions)
+            event["interest_tags"] = (
+                match_event_tags(event, user_tags) if user_tags else []
+            )
+        # Стабильная сортировка: класс события (выставка/не-выставка),
+        # затем приоритет ленты (неоценённые → like → ...), затем интересы.
         events.sort(
             key=lambda event: (
                 _event_type_rank(event),
+                _BUCKET_TIER.get(event.get("feed_bucket"), 0),
                 -len(event.get("interest_tags") or []),
             )
         )
+        active_events = [
+            event
+            for event in events
+            if event.get("feed_bucket") != FEED_BUCKET_SKIPPED_RECENT
+        ]
+        recent_skipped = [
+            event
+            for event in events
+            if event.get("feed_bucket") == FEED_BUCKET_SKIPPED_RECENT
+        ]
+        if not active_events:
+            # Все события недавно пропущены — не отдаём пустую ленту.
+            active_events = recent_skipped
+        if feed_type == FEED_TYPE_NEW:
+            unrated = [
+                event
+                for event in active_events
+                if event.get("feed_bucket")
+                in (FEED_BUCKET_NEW, FEED_BUCKET_SEEN)
+            ]
+            if unrated:
+                events = unrated
+            else:
+                # Неоценённых не осталось — fallback на «Для вас».
+                events = active_events
+                fallback_from = FEED_TYPE_NEW
+        else:
+            events = active_events
+
     if limit is None:
         top_events = events
     else:
@@ -994,12 +1192,18 @@ def get_feed(
             profile_tags,
             city,
             user_tags=user_tags,
+            feed_type=feed_type,
+            feed_bucket=event.get("feed_bucket"),
         )
-    return {
+    result = {
         "mode": mode,
         "events": top_events,
         "total_candidates": len(events),
+        "feed_type": feed_type,
     }
+    if fallback_from:
+        result["fallback_from"] = fallback_from
+    return result
 
 
 def explain_event(
@@ -1056,9 +1260,140 @@ def explain_event(
         return None
     event = dict(row)
     user_tags = get_user_tags(user_id)
-    return _build_explanation(
-        event, mode, profile_tags, city, user_tags=user_tags
+    action_states = _load_user_action_states(user_id)
+    feed_bucket = _classify_feed_bucket(
+        action_states.get(int(event["id"]))
     )
+    return _build_explanation(
+        event,
+        mode,
+        profile_tags,
+        city,
+        user_tags=user_tags,
+        feed_type=FEED_TYPE_FOR_YOU,
+        feed_bucket=feed_bucket,
+    )
+
+
+def count_liked_events(user_id: int) -> int:
+    """Сколько событий пользователь лайкнул (action='like')."""
+    if user_id is None:
+        return 0
+    synthetic = _is_synthetic_user(user_id)
+    try:
+        with engine.connect() as conn:
+            value = conn.execute(
+                text("""
+                    SELECT count(DISTINCT ui.event_id)
+                    FROM user_interactions ui
+                    WHERE ui.user_id = :user_id
+                      AND ui.action = 'like'
+                      AND ui.is_synthetic = :is_synthetic
+                """),
+                {
+                    "user_id": int(user_id),
+                    "is_synthetic": synthetic,
+                },
+            ).scalar()
+        return int(value or 0)
+    except SQLAlchemyError as e:
+        print(f"feed: ошибка подсчёта liked user={user_id}: {e}")
+        return 0
+
+
+def list_liked_events(
+    user_id: int,
+    limit: int = LIKED_PAGE_SIZE,
+    offset: int = 0,
+) -> list[dict]:
+    """Страница «Понравившиеся»: события с like, новые лайки сверху.
+
+    Отдельный от favorites и ленты список: like не теряется, даже если
+    событие уже прошло или не попало в актуальный пул.
+    """
+    if user_id is None:
+        return []
+    synthetic = _is_synthetic_user(user_id)
+    try:
+        params = {
+            "user_id": int(user_id),
+            "is_synthetic": synthetic,
+            "limit": max(int(limit), 0),
+            "offset": max(int(offset), 0),
+        }
+    except (TypeError, ValueError):
+        return []
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(f"""
+                    SELECT * FROM (
+                        SELECT DISTINCT ON (ui.event_id)
+                               ui.event_id, ui.created_at AS liked_at,
+                               e.id, e.title, e.url, e.summary, e.category,
+                               {_EFFECTIVE_CITY_SQL} AS city,
+                               e.address,
+                               COALESCE(e.start_date, e.image_start_date)
+                                   AS start_date,
+                               COALESCE(e.end_date, e.image_end_date)
+                                   AS end_date,
+                               e.source, e.source_id
+                        FROM user_interactions ui
+                        JOIN events e ON e.id = ui.event_id
+                        WHERE ui.user_id = :user_id
+                          AND ui.action = 'like'
+                          AND ui.is_synthetic = :is_synthetic
+                        ORDER BY ui.event_id, ui.created_at DESC
+                    ) t
+                    ORDER BY t.liked_at DESC, t.event_id DESC
+                    LIMIT :limit OFFSET :offset
+                """),
+                params,
+            ).mappings().all()
+        return [dict(row) for row in rows]
+    except SQLAlchemyError as e:
+        print(f"feed: ошибка списка liked user={user_id}: {e}")
+        return []
+
+
+def list_history_events(user_id: int, limit: int = 15) -> list[dict]:
+    """Опциональная «История»: последние view/click/like/skip пользователя."""
+    if user_id is None:
+        return []
+    synthetic = _is_synthetic_user(user_id)
+    try:
+        params = {
+            "user_id": int(user_id),
+            "is_synthetic": synthetic,
+            "limit": max(int(limit), 0),
+        }
+    except (TypeError, ValueError):
+        return []
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text("""
+                    SELECT * FROM (
+                        SELECT DISTINCT ON (ui.event_id)
+                               ui.event_id, ui.action,
+                               ui.created_at AS last_at,
+                               e.title, e.url
+                        FROM user_interactions ui
+                        JOIN events e ON e.id = ui.event_id
+                        WHERE ui.user_id = :user_id
+                          AND ui.is_synthetic = :is_synthetic
+                          AND ui.action IN ('view', 'click', 'like', 'skip')
+                        ORDER BY ui.event_id, ui.created_at DESC
+                    ) t
+                    ORDER BY t.last_at DESC, t.event_id DESC
+                    LIMIT :limit
+                """),
+                params,
+            ).mappings().all()
+        return [dict(row) for row in rows]
+    except SQLAlchemyError as e:
+        print(f"feed: ошибка истории user={user_id}: {e}")
+        return []
 
 
 def save_photo_attachment(event_id: int, attachment: str) -> None:

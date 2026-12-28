@@ -50,6 +50,12 @@ RANKER_MIN_SPLITS = 3
 COLLAB_ENABLED = False
 COLLAB_MIN_REAL_USERS = 3
 
+# Лента «Для вас»/«Далее» (src/ranking/feed.py): skip скрывается на
+# FEED_SKIP_COOLDOWN_DAYS дней (потом возвращается в самом низу), view/click
+# понижаются на FEED_VIEW_COOLDOWN_DAYS дней. like не исключается никогда.
+FEED_SKIP_COOLDOWN_DAYS = 30
+FEED_VIEW_COOLDOWN_DAYS = 3
+
 # Пользователи-админы бота выдачи: видят служебную кнопку «?» (объяснение
 # показа) в карточке. Текстовая команда /why доступна всем.
 ADMIN_USER_IDS = frozenset({1602713})
