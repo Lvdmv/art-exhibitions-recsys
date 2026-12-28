@@ -659,6 +659,7 @@ def _fetch_candidates(
                e.vk_photo_attachment,
                e.source, e.source_id, e.raw_text, e.published_at,
                e.image_start_date, e.image_end_date, e.image_dates_text,
+               e.llm_event_type,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes
         FROM events e
@@ -831,6 +832,7 @@ def _merge_collaborative_candidates(
                    e.vk_photo_attachment,
                    e.source, e.source_id, e.raw_text, e.published_at,
                    e.image_start_date, e.image_end_date, e.image_dates_text,
+                   e.llm_event_type,
                    NULL::double precision AS similarity,
                    0 AS expert_likes
             FROM events e
@@ -890,12 +892,15 @@ def get_feed(
 ) -> dict:
     """Персональная подборка: {"mode": ..., "events": [...]}.
 
-    include_seen=False — обычная выдача («➡️ Далее»): исключаются все
-    события, с которыми у пользователя были любые действия, плюс
-    exclude_ids (сессионные показанные).
-    include_seen=True — «🔄 Обновить»: ранее просмотренные/открытые
-    (view/click) события возвращаются в пул, исключаются только
-    размеченные like/skip (и переданные exclude_ids).
+    limit=None — вернуть весь отсортированный пул (бот кэширует его в
+    сессионную очередь и листает «➡️ Далее» без повторов до конца).
+
+    include_seen=False — исключаются все события, с которыми у пользователя
+    были любые действия (view/click/like/skip), плюс exclude_ids.
+    include_seen=True — ранее просмотренные/открытые (view/click) события
+    остаются в пуле, исключаются только размеченные like/skip (и переданные
+    exclude_ids). Бот использует include_seen=True и для «Обновить», и для
+    полной очереди «Далее» (без повторов в сессии).
     """
     has_positive, text_profile, image_profile, profile_tags = (
         _load_positive_profile(user_id)
@@ -930,7 +935,10 @@ def get_feed(
         city=city,
     )
     events = _demote_non_exhibition(events)
-    top_events = events[: max(int(limit), 0)]
+    if limit is None:
+        top_events = events
+    else:
+        top_events = events[: max(int(limit), 0)]
     for event in top_events:
         event["explain"] = _build_explanation(
             event, mode, profile_tags, city
@@ -971,6 +979,7 @@ def explain_event(
                {_EFFECTIVE_CITY_SQL} AS city,
                e.address, e.start_date, e.end_date, e.image_url,
                e.source, e.source_id, e.image_start_date, e.image_end_date,
+               e.llm_event_type,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes
         FROM events e

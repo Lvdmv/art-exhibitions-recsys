@@ -50,4 +50,8 @@ RANKER_MIN_SPLITS = 3
 COLLAB_ENABLED = False
 COLLAB_MIN_REAL_USERS = 3
 
+# Пользователи-админы бота выдачи: видят служебную кнопку «?» (объяснение
+# показа) в карточке. Текстовая команда /why доступна всем.
+ADMIN_USER_IDS = frozenset({1602713})
+
 

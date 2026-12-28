@@ -31,6 +31,7 @@ from vkbottle import (
 )
 from vkbottle.bot import Bot, Message, MessageEvent
 
+from config import ADMIN_USER_IDS
 from src.favorites import (
     FAVORITES_PAGE_SIZE,
     clear_favorites,
@@ -199,8 +200,10 @@ def _get_state(peer_id: int) -> dict:
     if state is None:
         state = {
             "shown": set(),
-            # сессионная очередь/исключения и кэш объяснений показа
+            # сессионная очередь (весь отсортированный пул), исключения и
+            # кэш объяснений показа
             "queue": [],
+            "queue_initialized": False,
             "exclude_ids": set(),
             "lock": asyncio.Lock(),
             # event_id -> объяснение/метрики показа (для логов и «Почему?»)
@@ -222,6 +225,7 @@ def _reset_feed_state(state: dict) -> None:
     """
     state["shown"] = set()
     state["queue"] = []
+    state["queue_initialized"] = False
     state["exclude_ids"] = set()
     state["event_meta"] = {}
     state["last_event_id"] = None
@@ -521,7 +525,14 @@ def format_explanation(meta: dict) -> str:
     return "\n".join(lines)
 
 
-def _card_keyboard(event_id: int) -> str:
+def _is_admin(user_id: int | None) -> bool:
+    try:
+        return int(user_id or 0) in ADMIN_USER_IDS
+    except (TypeError, ValueError):
+        return False
+
+
+def _card_keyboard(event_id: int, user_id: int | None = None) -> str:
     # В inline-клавиатуре VK допустимы только callback/open_link-кнопки
     # и 4 встроенных цвета: PRIMARY (синий), POSITIVE (зелёный),
     # NEGATIVE (красный), SECONDARY (серый).
@@ -563,6 +574,16 @@ def _card_keyboard(event_id: int) -> str:
         Callback("🔄", payload={"action": "refresh"}),
         color=KeyboardButtonColor.SECONDARY,
     )
+    # Служебная кнопка «?» (объяснение показа) — только для админа;
+    # текстовая команда «Почему»/«/why» доступна всем.
+    if _is_admin(user_id):
+        keyboard.add(
+            Callback(
+                "?",
+                payload={"action": "why", "event_id": event_id},
+            ),
+            color=KeyboardButtonColor.SECONDARY,
+        )
     return keyboard.get_json()
 
 
@@ -800,9 +821,14 @@ async def _send_next(target, fresh: bool = False) -> None:
     """Отправляет ровно одну следующую карточку (с афишей, если есть).
 
     Вызывается только по явному действию пользователя: «➡️ Далее»
-    (fresh=False, продолжает сессионную очередь без повторов) или
-    «🔄 Обновить» (fresh=True, сбрасывает очередь и пересчитывает выдачу
-    с нуля, возвращая ранее просмотренные view/click, но не like/skip).
+    (fresh=False, следующая карточка из сессионной очереди без повторов)
+    или «🔄 Обновить» (fresh=True, пересчёт всего пула с нуля: очередь
+    сбрасывается, возвращаются ранее просмотренные view/click, но не
+    like/skip, и снова показывается топ-1).
+
+    Вся отсортированная лента (весь пул get_feed(limit=None)) запрашивается
+    один раз за сессию/обновление и кэшируется в state["queue"], поэтому
+    «➡️ Далее» листает её до конца без повторных SQL-пересчётов.
     """
     peer_id = _peer_id_of(target)
     user_id = _user_id_of(target)
@@ -819,24 +845,31 @@ async def _send_next(target, fresh: bool = False) -> None:
                 flush=True,
             )
 
-        t_feed = time.perf_counter()
-        result = await asyncio.to_thread(
-            get_feed,
-            user_id,
-            limit=1,
-            exclude_ids=set(state["shown"]) | set(state["exclude_ids"]),
-            include_seen=fresh,
-        )
-        feed_dt = time.perf_counter() - t_feed
-        events = result["events"]
-        if fresh:
-            print(
-                f"vk_bot: пересчёт peer={peer_id}: режим={result.get('mode')} "
-                f"кандидатов={result.get('total_candidates')} "
-                f"топ={events[0]['id'] if events else 'нет'}",
-                flush=True,
+        feed_dt = 0.0
+        if not state.get("queue_initialized"):
+            t_feed = time.perf_counter()
+            result = await asyncio.to_thread(
+                get_feed,
+                user_id,
+                limit=None,
+                exclude_ids=(),
+                include_seen=True,
             )
-        if not events:
+            feed_dt = time.perf_counter() - t_feed
+            events = result["events"]
+            state["queue"] = list(events)
+            state["queue_initialized"] = True
+            if fresh:
+                print(
+                    f"vk_bot: пересчёт peer={peer_id}: "
+                    f"режим={result.get('mode')} "
+                    f"кандидатов={result.get('total_candidates')} "
+                    f"топ={events[0]['id'] if events else 'нет'}",
+                    flush=True,
+                )
+
+        queue = state["queue"]
+        if not queue:
             text_content = (
                 "Сейчас актуальных выставок нет."
                 if fresh
@@ -848,7 +881,7 @@ async def _send_next(target, fresh: bool = False) -> None:
             )
             return
 
-        event = events[0]
+        event = queue.pop(0)
         state["shown"].add(event["id"])
         state["last_event_id"] = event["id"]
         ranking_meta = dict(event.get("explain") or {})
@@ -898,7 +931,7 @@ async def _send_next(target, fresh: bool = False) -> None:
         await _send_to(
             peer_id,
             text_content,
-            keyboard=_card_keyboard(event["id"]),
+            keyboard=_card_keyboard(event["id"], user_id),
             attachment=attachment,
         )
         send_dt = time.perf_counter() - t_send
@@ -1410,7 +1443,7 @@ if __name__ == "__main__":
                 preview_user_id = int(sys.argv[pos + 1])
             except ValueError:
                 pass
-        feed = get_feed(preview_user_id, limit=1)
+        feed = get_feed(preview_user_id, limit=1, include_seen=True)
         print(
             f"Пользователь: {preview_user_id}, режим: {feed['mode']}, "
             f"кандидатов: {feed['total_candidates']}"

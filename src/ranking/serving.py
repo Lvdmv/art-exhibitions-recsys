@@ -137,18 +137,83 @@ _EXHIBITION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Словарь типов, которые возвращает LLM-классификатор (src/llm_event_type.py)
+# и которые допускает колонка events.llm_event_type.
+LLM_EVENT_TYPE_LABELS = (
+    "выставка",
+    "ярмарка",
+    "open_call",
+    "лекция",
+    "концерт",
+    "мастер-класс",
+    "фестиваль",
+    "другое",
+)
+
+_LLM_EVENT_TYPE_ALIASES = {
+    "выставка": "выставка",
+    "exhibition": "выставка",
+    "выставки": "выставка",
+    "экспозиция": "выставка",
+    "ярмарка": "ярмарка",
+    "ярмарки": "ярмарка",
+    "базар": "ярмарка",
+    "ярмарка/базар": "ярмарка",
+    "market": "ярмарка",
+    "fair": "ярмарка",
+    "open_call": "open_call",
+    "open call": "open_call",
+    "open-call": "open_call",
+    "опен-колл": "open_call",
+    "опен колл": "open_call",
+    "опенколл": "open_call",
+    "open_call/грант": "open_call",
+    "лекция": "лекция",
+    "лекции": "лекция",
+    "lecture": "лекция",
+    "концерт": "концерт",
+    "concert": "концерт",
+    "мастер-класс": "мастер-класс",
+    "мастер класс": "мастер-класс",
+    "masterclass": "мастер-класс",
+    "фестиваль": "фестиваль",
+    "festival": "фестиваль",
+    "другое": "другое",
+    "other": "другое",
+}
+
+
+def normalize_event_type(value) -> str | None:
+    """Приводит метку LLM к каноническому типу или None, если она невалидна."""
+    if value is None:
+        return None
+    key = " ".join(str(value).strip().lower().replace("ё", "е").split())
+    if not key:
+        return None
+    if key in LLM_EVENT_TYPE_LABELS:
+        return key
+    return _LLM_EVENT_TYPE_ALIASES.get(key)
+
 
 def classify_event_type(event) -> str:
-    """Определяет тип события по заголовку и summary.
+    """Тип события: приоритет у метки LLM из БД (events.llm_event_type).
 
-    Приоритет: явные open call / ярмарка / акция (в заголовке или summary)
-    всегда побеждают; затем не-выставочный тип из заголовка (если в
-    заголовке нет слова «выставка/экспозиция»); затем явная выставка в
-    заголовке/summary (перекрывает упоминания лекций/спектаклей в
-    описании); затем не-выставочный тип из summary; иначе «другое».
-    raw_text намеренно не используется: в постах о выставках часто
-    упоминаются лекции, ярмарки и фестивали вскользь.
+    Если llm_event_type заполнен и валиден — возвращается он (явная
+    «выставка» приоритетна, open_call/ярмарка исключаются, остальные
+    не-выставочные понижаются в feed). Пока метка LLM не заполнена, работает
+    эвристика-fallback по заголовку и summary.
+
+    Эвристика: явные open call / ярмарка / акция (в заголовке или summary)
+    побеждают; затем не-выставочный тип из заголовка (если в заголовке нет
+    «выставка/экспозиция»); затем явная выставка в заголовке/summary; затем
+    не-выставочный тип из summary; иначе «другое». raw_text намеренно не
+    используется: в постах о выставках часто упоминаются лекции и ярмарки
+    вскользь.
     """
+    llm_type = normalize_event_type(event.get("llm_event_type"))
+    if llm_type:
+        return llm_type
+
     title = str(event.get("title") or "")
     summary = str(event.get("summary") or "")
     combined = f"{title}\n{summary}"
@@ -391,6 +456,13 @@ def get_actual_events(limit: Optional[int] = None, today: Optional[date] = None)
         event
         for event in events
         if not _is_llm_garbage(event) and _is_dated_vk_post(event)
+    ]
+    # Тип события (LLM из БД, иначе эвристика): open call/ярмарки/акции
+    # не отдаём в serving. Остальные не-выставочные понижаются в feed.
+    events = [
+        event
+        for event in events
+        if classify_event_type(event) not in EXCLUDED_FEED_EVENT_TYPES
     ]
     events = dedupe_events(events)
     events = dedupe_referenced_posts(events)
