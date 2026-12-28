@@ -51,15 +51,9 @@ from src.user_tags import (
     set_user_tags,
 )
 from src.ranking.feed import (
-    FEED_TYPE_FOR_YOU,
-    FEED_TYPE_NEW,
-    LIKED_PAGE_SIZE,
-    count_liked_events,
     explain_event,
     get_event_announce,
     get_feed,
-    list_history_events,
-    list_liked_events,
     save_photo_attachment,
 )
 from src.ranking.serving import gallery_name
@@ -227,9 +221,6 @@ def _get_state(peer_id: int) -> dict:
             "event_meta": {},
             "last_event_id": None,
             "last_refresh_at": None,
-            # Текущий тип ленты для «Показать ещё»/«Далее»: for_you или new.
-            "feed_type": FEED_TYPE_FOR_YOU,
-            "fallback_notified": False,
         }
         user_state[peer_id] = state
     return state
@@ -239,8 +230,8 @@ def _reset_feed_state(state: dict) -> None:
     """Полный сброс сессионной выдачи при смене ленты/«🔄 Обновить».
 
     Сбрасываются очередь, показанные id, exclude_ids и кэш метрик показа:
-    следующая карточка строится заново по ранжированию «Для вас»/«Новое»
-    (неоценённые выше, like/view/click не теряются, skip по cooldown).
+    следующая карточка строится заново с топ-1 по всей ленте (неоценённые
+    выше, view/click ниже, like внизу, skip исключены).
     """
     state["shown"] = set()
     state["queue"] = []
@@ -248,7 +239,6 @@ def _reset_feed_state(state: dict) -> None:
     state["exclude_ids"] = set()
     state["event_meta"] = {}
     state["last_event_id"] = None
-    state["fallback_notified"] = False
 
 
 # --- Загрузка афиши в VK ---
@@ -552,29 +542,18 @@ def format_explanation(meta: dict) -> str:
             )
         else:
             lines.append("Совпадений с интересами нет")
-    feed_type = meta.get("feed_type")
     feed_bucket = meta.get("feed_bucket")
-    if feed_type or feed_bucket:
-        feed_labels = {
-            "for_you": "Для вас",
-            "new": "Новое",
-            "legacy": "Лента",
-        }
+    if feed_bucket:
         bucket_labels = {
             "new": "неоценённое (высокий приоритет)",
             "seen": "просмотрено/клик (понижено, cooldown)",
-            "liked": "вы поставили ❤️ (повтор ниже неоценённых)",
-            "skipped": "пропущено ранее (в самом низу)",
-            "skipped_recent": "пропущено недавно (только fallback)",
+            "liked": "вы поставили ❤️ (внизу ленты)",
+            "skipped": "пропущено (fallback: пропущено всё)",
         }
-        feed_line = feed_labels.get(feed_type, feed_type or "")
-        if feed_bucket:
-            bucket_line = bucket_labels.get(feed_bucket, feed_bucket)
-            feed_line = (
-                f"{feed_line} · {bucket_line}" if feed_line else bucket_line
-            )
-        if feed_line:
-            lines.append(f"Лента: {feed_line}")
+        lines.append(
+            "Место в ленте: "
+            + bucket_labels.get(feed_bucket, str(feed_bucket))
+        )
     lines.append(f"Ранкер: {meta.get('model_version') or 'baseline'}")
     event_type = meta.get("event_type")
     if event_type:
@@ -661,32 +640,14 @@ def _refresh_keyboard() -> str:
 
 
 def _reply_keyboard() -> str:
-    """Постоянная нижняя reply-клавиатура vk_bot.
-
-    Ряд 1: Показать ещё / Для вас / 🆕 Новое.
-    Ряд 2: ⭐ Избранное / ❤️ Понравившиеся / ⚙️ Интересы.
-    «🔄 Обновить» остаётся только inline в карточке/под лентой.
-    """
+    """Постоянная нижняя reply-клавиатура: Показать ещё / Избранное / Интересы."""
     keyboard = Keyboard(one_time=False, inline=False)
     keyboard.add(
         Text("Показать ещё", payload={"action": "more"}),
         color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
-        Text("Для вас", payload={"action": "for_you"}),
-        color=KeyboardButtonColor.PRIMARY,
-    )
-    keyboard.add(
-        Text("🆕 Новое", payload={"action": "new"}),
-        color=KeyboardButtonColor.SECONDARY,
-    )
-    keyboard.row()
-    keyboard.add(
         Text("⭐ Избранное", payload={"action": "favorites"}),
-        color=KeyboardButtonColor.SECONDARY,
-    )
-    keyboard.add(
-        Text("❤️ Понравившиеся", payload={"action": "liked"}),
         color=KeyboardButtonColor.SECONDARY,
     )
     keyboard.add(
@@ -913,43 +874,19 @@ async def _resolve_ranking_meta(target, event_id: int) -> dict:
     return meta
 
 
-async def _build_queue(state: dict, user_id: int, feed_type: str):
-    """Запрашивает у get_feed полную отсортированную ленту и кэширует её."""
-    t_feed = time.perf_counter()
-    result = await asyncio.to_thread(
-        get_feed,
-        user_id,
-        limit=None,
-        exclude_ids=(),
-        include_seen=True,
-        feed_type=feed_type,
-    )
-    feed_dt = time.perf_counter() - t_feed
-    events = result["events"]
-    state["queue"] = list(events)
-    state["queue_initialized"] = True
-    return result, feed_dt
-
-
-async def _send_next(
-    target,
-    fresh: bool = False,
-    feed_type: str | None = None,
-) -> None:
+async def _send_next(target, fresh: bool = False) -> None:
     """Отправляет ровно одну следующую карточку (с афишей, если есть).
 
     Вызывается только по явному действию пользователя:
       * «➡️ Далее»/«Показать ещё» (fresh=False) — следующая карточка из
-        сессионной очереди без повторов; если очередь закончилась, лента
-        пересобирается заново (по приоритетам cooldown), чтобы не пустеть;
-      * «Для вас» / «🎨 Актуальные выставки» / «🔄 Обновить» (fresh=True,
-        feed_type="for_you") — все актуальные события: неоценённые выше,
-        like/view/click не исключаются навсегда, skip скрыт по cooldown;
-      * «🆕 Новое» (fresh=True, feed_type="new") — только неоценённые;
-        если их 0 — fallback на «Для вас» (одно уведомление).
+        сессионной очереди по всему пулу (без повторов до конца);
+      * «🎨 Актуальные выставки»/«🔄 Обновить» (fresh=True) — пересчёт
+        ленты заново с топ-1 (с учётом новых like/skip/поступлений).
 
     Вся отсортированная лента (get_feed(limit=None)) запрашивается один раз
-    за сессию/обновление и кэшируется в state["queue"].
+    за сессию/обновление и кэшируется в state["queue"]. Когда очередь
+    закончилась, «Показать ещё»/«Далее» предлагает «🔄 Обновить», а не
+    зацикливает ленту.
     """
     peer_id = _peer_id_of(target)
     user_id = _user_id_of(target)
@@ -958,29 +895,30 @@ async def _send_next(
     async with state["lock"]:
         if fresh:
             _reset_feed_state(state)
-            state["feed_type"] = feed_type or FEED_TYPE_FOR_YOU
             state["last_refresh_at"] = datetime.now()
             print(
-                f"vk_bot: обновление выдачи peer={peer_id} "
-                f"feed_type={state['feed_type']} — очередь, shown и "
-                f"exclude_ids сброшены, полный пересчёт get_feed",
+                f"vk_bot: обновление выдачи peer={peer_id} — очередь, "
+                f"shown и exclude_ids сброшены, полный пересчёт get_feed",
                 flush=True,
             )
-        elif feed_type:
-            state["feed_type"] = feed_type
 
-        current_feed_type = state.get("feed_type") or FEED_TYPE_FOR_YOU
         feed_dt = 0.0
-        result = None
         if not state.get("queue_initialized"):
-            result, feed_dt = await _build_queue(
-                state, user_id, current_feed_type
+            t_feed = time.perf_counter()
+            result = await asyncio.to_thread(
+                get_feed,
+                user_id,
+                limit=None,
+                exclude_ids=(),
+                include_seen=True,
             )
+            feed_dt = time.perf_counter() - t_feed
+            events = result["events"]
+            state["queue"] = list(events)
+            state["queue_initialized"] = True
             if fresh:
-                events = state["queue"]
                 print(
-                    f"vk_bot: пересчёт peer={peer_id} "
-                    f"feed_type={current_feed_type}: "
+                    f"vk_bot: пересчёт peer={peer_id}: "
                     f"режим={result.get('mode')} "
                     f"кандидатов={result.get('total_candidates')} "
                     f"топ={events[0]['id'] if events else 'нет'}",
@@ -988,37 +926,11 @@ async def _send_next(
                 )
 
         queue = state["queue"]
-        if not queue and not fresh:
-            # Очередь закончилась — пересобираем ленту заново, а не
-            # показываем пустоту (старые лайки/просмотры вернутся ниже).
-            result, feed_dt = await _build_queue(
-                state, user_id, current_feed_type
-            )
-            queue = state["queue"]
-            print(
-                f"vk_bot: очередь peer={peer_id} закончилась — пересчёт "
-                f"feed_type={current_feed_type}, событий={len(queue)}",
-                flush=True,
-            )
-
-        if (
-            result is not None
-            and result.get("fallback_from") == FEED_TYPE_NEW
-            and not state.get("fallback_notified")
-        ):
-            state["fallback_notified"] = True
-            await _send_to(
-                peer_id,
-                "Неоценённых выставок не осталось — показываю «Для вас»: "
-                "понравившиеся, просмотренные и новые.",
-                keyboard=_reply_keyboard(),
-            )
-
         if not queue:
             text_content = (
                 "Сейчас актуальных выставок нет."
                 if fresh
-                else "Сейчас актуальных выставок нет. Нажмите «🔄 Обновить», "
+                else "Это все актуальные выставки. Нажмите «🔄 Обновить», "
                 "чтобы пересчитать подборку."
             )
             await _send_to(
@@ -1243,151 +1155,6 @@ async def _send_favorites(
     await _send_to(peer_id, text_content, keyboard=keyboard)
 
 
-# --- Понравившиеся (like из user_interactions) и История ---
-
-
-def _liked_keyboard(
-    items: list[dict],
-    offset: int,
-    has_more: bool,
-    total: int,
-) -> str:
-    """Inline-кнопки «Понравившихся»: ссылки на пункты, ещё, «Для вас»."""
-    keyboard = Keyboard(one_time=False, inline=True)
-    link_buttons = 0
-    for idx, item in enumerate(items, start=offset + 1):
-        url = str(item.get("url") or "").strip()
-        if url:
-            keyboard.add(OpenLink(url, f"🔗 {idx}"))
-            link_buttons += 1
-    if link_buttons:
-        keyboard.row()
-    if has_more:
-        keyboard.add(
-            Callback(
-                "⬇️ Показать ещё",
-                payload={
-                    "action": "liked_more",
-                    "offset": offset + LIKED_PAGE_SIZE,
-                },
-            ),
-            color=KeyboardButtonColor.PRIMARY,
-        )
-    keyboard.add(
-        Callback(
-            "🎨 Для вас",
-            payload={"action": "for_you"},
-        ),
-        color=KeyboardButtonColor.PRIMARY,
-    )
-    return keyboard.get_json()
-
-
-async def _build_liked_view(
-    user_id: int, offset: int
-) -> tuple[str, str]:
-    """Текст и клавиатура страницы «Понравившиеся» (без фото)."""
-    total = await asyncio.to_thread(count_liked_events, user_id)
-    if total <= 0:
-        return (
-            "❤️ Понравившихся пока нет\n"
-            "Нажмите ❤️ в карточке выставки.",
-            _favorites_empty_keyboard(),
-        )
-    offset = max(0, int(offset))
-    if offset >= total:
-        offset = max(
-            0,
-            ((total - 1) // LIKED_PAGE_SIZE) * LIKED_PAGE_SIZE,
-        )
-    items = await asyncio.to_thread(
-        list_liked_events, user_id, LIKED_PAGE_SIZE, offset
-    )
-    if not items:
-        return (
-            "❤️ Понравившихся пока нет\n"
-            "Нажмите ❤️ в карточке выставки.",
-            _favorites_empty_keyboard(),
-        )
-    page = offset // LIKED_PAGE_SIZE + 1
-    blocks = [f"❤️ Понравившиеся ({total}) · стр. {page}"]
-    for idx, item in enumerate(items, start=offset + 1):
-        blocks.append(format_favorites_item(item, idx))
-    has_more = offset + len(items) < total
-    return "\n\n".join(blocks), _liked_keyboard(
-        items, offset, has_more, total
-    )
-
-
-async def _send_liked(
-    target, offset: int = 0, edit: bool = False
-) -> None:
-    """Отправляет (или обновляет) список «Понравившиеся» без картинок."""
-    peer_id = _peer_id_of(target)
-    user_id = _user_id_of(target)
-    text_content, keyboard = await _build_liked_view(user_id, offset)
-    if edit and hasattr(target, "edit_message"):
-        try:
-            await target.edit_message(
-                message=text_content, keyboard=keyboard
-            )
-            return
-        except Exception as e:
-            print(
-                f"vk_bot: не удалось обновить сообщение понравившихся ({e}); "
-                f"отправляю новое",
-                flush=True,
-            )
-    await _send_to(peer_id, text_content, keyboard=keyboard)
-
-
-_HISTORY_ACTION_LABELS = {
-    "view": "👁 просмотр",
-    "click": "🔗 открыт анонс",
-    "like": "❤️ лайк",
-    "skip": "👎 пропуск",
-}
-
-
-def format_history(items: list[dict]) -> str:
-    """Текст опциональной «Истории» действий (view/click/like/skip)."""
-    if not items:
-        return (
-            "🕘 История пока пустая.\n"
-            "Нажмите «🎨 Актуальные выставки», чтобы начать."
-        )
-    blocks = [f"🕘 История (последние {len(items)})"]
-    for item in items:
-        action = _HISTORY_ACTION_LABELS.get(
-            str(item.get("action")), str(item.get("action") or "")
-        )
-        last_at = item.get("last_at")
-        when = (
-            last_at.strftime("%d.%m %H:%M")
-            if hasattr(last_at, "strftime")
-            else ""
-        )
-        title = _clean_title(item.get("title"))
-        url = str(item.get("url") or "").strip()
-        lines = [f"{action} · {when}".strip()]
-        lines.append(title)
-        if url:
-            lines.append(url)
-        blocks.append("\n".join(lines))
-    return "\n\n".join(blocks)
-
-
-async def _send_history(target) -> None:
-    items = await asyncio.to_thread(
-        list_history_events, _user_id_of(target), 8
-    )
-    await _send_to(
-        _peer_id_of(target),
-        format_history(items),
-        keyboard=_favorites_empty_keyboard(),
-    )
-
-
 # --- Интересы (теги в user_tags) ---
 
 
@@ -1571,17 +1338,8 @@ async def start_handler(message: Message):
         return
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
-        Callback("🎨 Актуальные выставки", payload={"action": "for_you"}),
+        Callback("🎨 Актуальные выставки", payload={"action": "show"}),
         color=KeyboardButtonColor.PRIMARY,
-    )
-    keyboard.row()
-    keyboard.add(
-        Callback("🆕 Новое", payload={"action": "new"}),
-        color=KeyboardButtonColor.PRIMARY,
-    )
-    keyboard.add(
-        Callback("❤️ Понравившиеся", payload={"action": "liked"}),
-        color=KeyboardButtonColor.SECONDARY,
     )
     keyboard.row()
     keyboard.add(
@@ -1596,8 +1354,7 @@ async def start_handler(message: Message):
         "Привет! Здесь выставки, которые идут сейчас или ещё не закончились.\n"
         "\n"
         "Как пользоваться:\n"
-        "🎨 Актуальные выставки — лента «Для вас»\n"
-        "🆕 Новое — неоценённые; ❤️ Понравившиеся — ваши лайки\n"
+        "🎨 Актуальные выставки — лента\n"
         "➡️ Далее — следующая; ⭐ — в избранное; ⭐ Избранное — сохранённые\n"
         "❤️/👎 — нравится / не нравится (улучшает рекомендации)\n"
         "⚙️ Интересы — выбрать теги\n"
@@ -1610,8 +1367,7 @@ async def start_handler(message: Message):
     )
     await message.answer(
         "Кнопки внизу: «Показать ещё» — следующая выставка, "
-        "«Для вас» — вся лента, «🆕 Новое» — неоценённые, "
-        "«⭐ Избранное» — сохранённые, «❤️ Понравившиеся» — лайки, "
+        "«⭐ Избранное» — список избранного, "
         "«⚙️ Интересы» — выбрать темы.",
         keyboard=_reply_keyboard(),
         random_id=_rand_id(),
@@ -1659,58 +1415,6 @@ async def refresh_handler(message: Message):
     if _is_duplicate_action(message, "refresh", payload):
         return
     await _send_next(message, fresh=True)
-
-
-@bot.on.message(payload_contains={"action": "for_you"})
-async def for_you_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    payload = _payload_of(message)
-    if _is_duplicate_action(message, "for_you", payload):
-        return
-    await _send_next(message, fresh=True, feed_type=FEED_TYPE_FOR_YOU)
-
-
-@bot.on.message(payload_contains={"action": "new"})
-async def new_feed_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    payload = _payload_of(message)
-    if _is_duplicate_action(message, "new", payload):
-        return
-    await _send_next(message, fresh=True, feed_type=FEED_TYPE_NEW)
-
-
-@bot.on.message(payload_contains={"action": "liked"})
-async def liked_list_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    payload = _payload_of(message)
-    if _is_duplicate_action(message, "liked", payload):
-        return
-    await _send_liked(message, offset=0)
-
-
-@bot.on.message(payload_contains={"action": "liked_more"})
-async def liked_more_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    payload = _payload_of(message)
-    if _is_duplicate_action(message, "liked_more", payload):
-        return
-    await _send_liked(
-        message, offset=_offset_from_payload(payload)
-    )
-
-
-@bot.on.message(payload_contains={"action": "history"})
-async def history_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    payload = _payload_of(message)
-    if _is_duplicate_action(message, "history", payload):
-        return
-    await _send_history(message)
 
 
 @bot.on.message(payload_contains={"action": "next"})
@@ -1944,52 +1648,14 @@ async def message_event_handler(event: MessageEvent):
         await _send_why(event, payload)
         return
 
-    if action in ("liked",):
-        await _ack_event(event)
-        await _send_liked(event, offset=0)
-        return
-
-    if action == "liked_more":
-        await _ack_event(event)
-        await _send_liked(
-            event, offset=_offset_from_payload(payload)
-        )
-        return
-
-    if action == "history":
-        await _ack_event(event)
-        await _send_history(event)
-        return
-
     if action in ("next", "more"):
         await _ack_event(event)
         await _send_next(event, fresh=False)
         return
 
-    if action in ("show", "for_you"):
+    if action in ("show", "start", "feed", "refresh"):
         await _ack_event(event)
-        await _send_next(
-            event, fresh=True, feed_type=FEED_TYPE_FOR_YOU
-        )
-        return
-
-    if action == "new":
-        await _ack_event(event)
-        await _send_next(event, fresh=True, feed_type=FEED_TYPE_NEW)
-        return
-
-    if action in ("start", "feed"):
-        await _ack_event(event)
-        await _send_next(
-            event, fresh=True, feed_type=FEED_TYPE_FOR_YOU
-        )
-        return
-
-    if action == "refresh":
-        await _ack_event(event)
-        await _send_next(
-            event, fresh=True, feed_type=FEED_TYPE_FOR_YOU
-        )
+        await _send_next(event, fresh=True)
         return
 
     await _ack_event(event)
@@ -2039,63 +1705,7 @@ async def refresh_text_handler(message: Message):
         return
     if _is_duplicate_action(message, "refresh", {}):
         return
-    await _send_next(
-        message, fresh=True, feed_type=FEED_TYPE_FOR_YOU
-    )
-
-
-@bot.on.message(
-    text=["Для вас", "✨ Для вас", "/for_you", "/foryou", "/для вас"]
-)
-async def for_you_text_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    if _is_duplicate_action(message, "for_you", {}):
-        return
-    await _send_next(
-        message, fresh=True, feed_type=FEED_TYPE_FOR_YOU
-    )
-
-
-@bot.on.message(
-    text=["🆕 Новое", "Новое", "/new", "/новое", "/Новое"]
-)
-async def new_feed_text_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    if _is_duplicate_action(message, "new", {}):
-        return
-    await _send_next(message, fresh=True, feed_type=FEED_TYPE_NEW)
-
-
-@bot.on.message(
-    text=[
-        "❤️ Понравившиеся",
-        "Понравившиеся",
-        "/liked",
-        "/Liked",
-        "/likes",
-        "/понравившиеся",
-        "/Понравившиеся",
-    ]
-)
-async def liked_text_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    if _is_duplicate_action(message, "liked", {}):
-        return
-    await _send_liked(message, offset=0)
-
-
-@bot.on.message(
-    text=["🕘 История", "История", "/history", "/History", "/история"]
-)
-async def history_text_handler(message: Message):
-    if _is_duplicate(message):
-        return
-    if _is_duplicate_action(message, "history", {}):
-        return
-    await _send_history(message)
+    await _send_next(message, fresh=True)
 
 
 @bot.on.message(
