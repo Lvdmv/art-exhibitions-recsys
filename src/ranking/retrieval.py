@@ -16,6 +16,7 @@ from typing import Optional, Sequence
 
 from sqlalchemy import text
 
+import config
 from config import IMAGE_SIMILARITY_WEIGHT
 from src.database.db import engine
 
@@ -100,21 +101,105 @@ def retrieve_collaborative_candidates(
     exclude_ids=(),
     city: Optional[str] = None,
 ) -> Optional[list[dict]]:
-    """Второй источник кандидатов: collaborative (ALS / ItemKNN).
+    """Второй источник кандидатов: collaborative (ItemKNN по реальным данным).
 
-    Пока выключен и возвращает None. Точка подключения на будущее:
-    когда накопится достаточно user_interactions (несколько пользователей,
-    сотни общих событий), здесь нужно обучить/загрузить модель и вернуть
-    список кандидатов вида::
+    Включён только при COLLAB_ENABLED=True и не менее COLLAB_MIN_REAL_USERS
+    (3) реальных пользователей. Синтетические действия (is_synthetic=TRUE)
+    игнорируются полностью. Возвращает список словарей::
 
         {"id": <event_id>, "source": "collaborative",
          "collaborative_score": <float>}
 
-    с теми же ограничениями пула (актуальность, город, не rejected,
-    exclude_ids). В feed.py кандидаты из этого источника можно будет
-    объединять с content-based/current-пулом до вызова rank_candidates().
+    с ограничениями актуального пула (актуальность, город, не rejected,
+    embedding IS NOT NULL, exclude_ids). При выключенном флаге, нехватке
+    пользователей или любой ошибке возвращает None (fallback на
+    content-based в feed.py).
     """
-    return None
+    if not bool(getattr(config, "COLLAB_ENABLED", False)):
+        return None
+    try:
+        min_users = int(getattr(config, "COLLAB_MIN_REAL_USERS", 3))
+        with engine.connect() as conn:
+            real_users = int(conn.execute(text("""
+                SELECT count(DISTINCT user_id)
+                FROM user_interactions
+                WHERE is_synthetic = FALSE
+            """)).scalar() or 0)
+            if real_users < min_users:
+                return None
+            rows = conn.execute(text("""
+                SELECT user_id, event_id, action
+                FROM user_interactions
+                WHERE is_synthetic = FALSE
+                  AND action IN ('like', 'click')
+            """)).mappings().all()
+        if not rows:
+            return None
+        positives = {}
+        for row in rows:
+            uid = int(row["user_id"])
+            eid = int(row["event_id"])
+            positives.setdefault(uid, {})[eid] = 1.0
+        if user_id not in positives:
+            return None
+
+        today = datetime.combine(date.today(), time.min)
+        exclude_set = {int(i) for i in exclude_ids}
+        params = {"today": today, "city": city}
+        city_filter = ""
+        if city:
+            city_filter = (
+                "AND (city = :city OR (:city = 'Санкт-Петербург' AND city = 'СПб'))"
+            )
+        with engine.connect() as conn:
+            candidate_ids = [
+                int(row)
+                for row in conn.execute(text(f"""
+                    SELECT id FROM events
+                    WHERE embedding IS NOT NULL
+                      AND (expert_status IS NULL OR expert_status <> 'rejected')
+                      AND (
+                          start_date >= :today
+                          OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
+                      )
+                      AND COALESCE(start_date, end_date) >= :today - {MAX_EVENT_AGE_SQL}
+                      AND (
+                          end_date IS NULL
+                          OR end_date <= start_date + {MAX_EVENT_DURATION_SQL}
+                      )
+                      {city_filter}
+                """), params).scalars().all()
+            ]
+        if not candidate_ids:
+            return None
+        train_rows = [
+            (uid, eid, 1.0)
+            for uid, items in positives.items()
+            for eid in items
+        ]
+        from src.ranking.collab import ItemKNNModel
+
+        model = ItemKNNModel(top_k=80).fit(train_rows)
+        recs = model.recommend(
+            positives[user_id],
+            candidate_ids,
+            exclude_ids=exclude_set,
+            limit=limit or DEFAULT_POOL_SIZE,
+        )
+        return [
+            {
+                "id": int(rec["id"]),
+                "source": "collaborative",
+                "collaborative_score": float(rec["collaborative_score"]),
+            }
+            for rec in recs
+        ]
+    except Exception as e:
+        print(
+            f"retrieval: collaborative недоступен ({e}); fallback на content-based.",
+            flush=True,
+        )
+        return None
 
 
 def retrieve_candidates(

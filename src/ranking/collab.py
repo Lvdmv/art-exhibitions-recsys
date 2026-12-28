@@ -1,17 +1,18 @@
-"""Collaborative-фильтрация (ItemKNN и простой ALS) для проверок на синтетике.
+"""Collaborative-фильтрация (ItemKNN и простой ALS) на numpy.
 
-Не подключена к продовой выдаче: retrieval.retrieve_collaborative_candidates
-пока возвращает None. Здесь — чистые реализации на numpy/scipy, чтобы
-прогонять пайплайн collaborative на синтетических пользователях/действиях
-и оценивать hit-rate/MRR без влияния на реальных пользователей.
+Не подключена к продовой выдаче по умолчанию: retrieval.
+retrieve_collaborative_candidates возвращает None, пока COLLAB_ENABLED=False
+или реальных пользователей меньше COLLAB_MIN_REAL_USERS (3). Синтетические
+действия (is_synthetic=TRUE) в collaborative не загружаются — только
+отдельные проверки synthetic_check на синтетике.
+
+Реализация без scipy, чтобы модуль можно было использовать в контейнере бота
+(там есть только numpy).
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
-
 import numpy as np
-from scipy import sparse
 
 
 def _collect_matrix(rows):
@@ -48,11 +49,11 @@ class ItemKNNModel:
             return self
 
         # Бинарное «взаимодействовал» + нормировка по предметам (cosine).
-        binary = sparse.csr_matrix((r > 0).astype(float))
-        norms = np.sqrt(np.asarray(binary.multiply(binary).sum(axis=0))).ravel()
+        binary = (r > 0).astype(float)
+        norms = np.sqrt(np.sum(binary * binary, axis=0))
         norms[norms == 0] = 1.0
-        normalized = binary @ sparse.diags(1.0 / norms)
-        sim = (normalized.T @ normalized).toarray()
+        normalized = binary / norms
+        sim = normalized.T @ normalized
         np.fill_diagonal(sim, 0.0)
         if self.top_k and self.top_k < sim.shape[1]:
             k = int(self.top_k)

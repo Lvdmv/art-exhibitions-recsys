@@ -1,19 +1,381 @@
+"""Сбор датасета ранкера с честным временным сплитом.
+
+Правила:
+  * expert_status (liked/skipped) — основной сигнал, вес 1.0;
+  * тест — ТОЛЬКО экспертные метки после cutoff; LLM и sampled-негативы
+    в тест не попадают никогда;
+  * профиль пользователя (similarity) строится только по train-лайкам
+    эксперта до cutoff — без утечки из теста;
+  * LLM-псевдо-метки (like/skip, expert_status IS NULL, вес llm_weight,
+    uncertain исключён) добавляются в train только для событий, созданных
+    до cutoff; при появлении expert_status LLM-метка игнорируется;
+  * sampled-негативы также берутся только из событий, созданных до cutoff;
+    при включённых LLM-метках события с llm_status like/skip исключаются из
+    sampled-пула (uncertain как метка не обучается, но может сэмплироваться
+    как неразмеченный негатив);
+  * cap LLM-вклада: суммарный вес LLM-строк <= llm_cap_ratio * вес
+    экспертных train-строк; при превышении LLM-строки детерминированно
+    сабсэмплируются (seed).
+"""
+
+from __future__ import annotations
+
 from datetime import date, datetime, time
 
-import pandas as pd
 import numpy as np
-import json
+import pandas as pd
 from sqlalchemy import text
+
 from config import LLM_LABEL_WEIGHT
 from src.database.db import engine
-from src.ranking.retrieval import ASSUMED_DURATION_SQL, MAX_EVENT_DURATION_SQL
+from src.ranking.retrieval import (
+    ASSUMED_DURATION_SQL,
+    MAX_EVENT_DURATION_SQL,
+)
+
+FEATURES = ["is_contemporary", "is_spb", "has_date", "similarity"]
+EXPERT_STATUSES = ("liked", "skipped")
+LLM_STATUSES = ("like", "skip")
 
 
 def cosine_similarity(vec1, vec2):
-    """Считает косинусное сходство между двумя векторами."""
-    vec1 = np.array(vec1)
-    vec2 = np.array(vec2)
-    return np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2) + 1e-8)
+    """Косинусное сходство двух векторов."""
+    vec1 = np.asarray(vec1, dtype=float)
+    vec2 = np.asarray(vec2, dtype=float)
+    return float(
+        np.dot(vec1, vec2) / (np.linalg.norm(vec1) * np.linalg.norm(vec2) + 1e-8)
+    )
+
+
+def _as_embedding(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            return np.asarray(__import__("json").loads(value), dtype=float)
+        except ValueError:
+            return None
+    return np.asarray(value, dtype=float)
+
+
+def _build_profile(liked_rows):
+    vectors = []
+    for row in liked_rows:
+        vec = _as_embedding(row["embedding"])
+        if vec is not None:
+            vectors.append(vec)
+    if not vectors:
+        return None
+    profile = np.mean(vectors, axis=0)
+    print(f"Профиль train-пользователя построен по {len(vectors)} лайкам.")
+    return profile
+
+
+def _similarity_for(row, profile) -> float:
+    if profile is None:
+        return 0.0
+    vec = _as_embedding(row["embedding"])
+    if vec is None:
+        return 0.0
+    return cosine_similarity(vec, profile)
+
+
+def _row_features(row, profile) -> dict:
+    return {
+        "id": int(row["id"]),
+        "event_id": int(row["id"]),
+        "is_contemporary": (
+            1 if row["category"] == "Современное искусство" else 0
+        ),
+        "is_spb": 1 if row["city"] == "Санкт-Петербург" else 0,
+        "has_date": 1 if row["start_date"] else 0,
+        "similarity": _similarity_for(row, profile),
+        "category": row["category"],
+        "city": row["city"],
+        "start_date": row["start_date"],
+        "end_date": row.get("end_date"),
+    }
+
+
+def _load_experts():
+    with engine.connect() as conn:
+        rows = conn.execute(text("""
+            SELECT id, expert_status, category, city, start_date, end_date,
+                   embedding, created_at,
+                   COALESCE(labeled_at, created_at) AS ts
+            FROM events
+            WHERE expert_status IN ('liked', 'skipped')
+            ORDER BY ts, id
+        """)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _load_llm_rows(cutoff):
+    where = [
+        "expert_status IS NULL",
+        "llm_status IN ('like', 'skip')",
+        "embedding IS NOT NULL",
+    ]
+    params = {}
+    if cutoff is not None:
+        where.append("created_at < :cutoff")
+        params["cutoff"] = cutoff
+    with engine.connect() as conn:
+        rows = conn.execute(text(f"""
+            SELECT id, llm_status, llm_score, category, city,
+                   start_date, end_date, embedding, created_at
+            FROM events
+            WHERE {' AND '.join(where)}
+            ORDER BY created_at, id
+        """), params).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def _load_sampled_rows(
+    cutoff, limit, pool_negatives, rng, exclude_llm_labeled: bool = False
+):
+    if limit <= 0:
+        return []
+    where = [
+        "expert_status IS NULL",
+        "embedding IS NOT NULL",
+    ]
+    # Когда LLM like/skip используются как строки train, те же события нельзя
+    # одновременно сэмплировать как негативы. uncertain как метка не
+    # обучается, но как неразмеченное событие может попасть в sampled-пул.
+    if exclude_llm_labeled:
+        where.append("(llm_status IS NULL OR llm_status NOT IN ('like', 'skip'))")
+    params = {"limit": int(limit)}
+    if cutoff is not None:
+        where.append("created_at < :cutoff")
+        params["cutoff"] = cutoff
+    if pool_negatives:
+        today = cutoff.date() if cutoff is not None else date.today()
+        params["today"] = datetime.combine(today, time.min)
+        where.append(
+            "(start_date >= :today OR COALESCE(end_date, "
+            f"start_date + {ASSUMED_DURATION_SQL}) >= :today)"
+        )
+        where.append(
+            f"(end_date IS NULL OR end_date <= start_date + {MAX_EVENT_DURATION_SQL})"
+        )
+    # Детерминированная выборка в Python (seed), а не ORDER BY RANDOM().
+    sql = f"""
+        SELECT id, category, city, start_date, end_date, embedding, created_at
+        FROM events
+        WHERE {' AND '.join(where)}
+        ORDER BY id
+    """
+    with engine.connect() as conn:
+        rows = [dict(r) for r in conn.execute(text(sql), params).mappings().all()]
+    if len(rows) <= limit:
+        return rows
+    chosen = rng.choice(len(rows), size=limit, replace=False)
+    return [rows[idx] for idx in sorted(int(i) for i in chosen)]
+
+
+def _parse_llm_rows(
+    llm_raw, profile, llm_weight, expert_train_count, llm_cap_ratio, rng,
+):
+    """Собирает LLM-строки и применяет cap на суммарный effective weight."""
+    records = []
+    for row in llm_raw:
+        features = _row_features(row, profile)
+        records.append({
+            **features,
+            "target": 1 if row["llm_status"] == "like" else 0,
+            "ts": row["created_at"],
+            "is_sampled": False,
+            "label_source": "llm",
+            "sample_weight": float(llm_weight),
+            "llm_score": row["llm_score"],
+            "llm_status": row["llm_status"],
+        })
+    if not records:
+        return []
+    before = len(records)
+    if llm_cap_ratio and llm_cap_ratio > 0 and llm_weight > 0:
+        max_weight = float(llm_cap_ratio) * float(expert_train_count)
+        max_rows = int(max_weight / float(llm_weight))
+        if len(records) > max_rows:
+            if max_rows <= 0:
+                records = []
+            else:
+                chosen = rng.choice(
+                    len(records), size=max_rows, replace=False
+                )
+                records = [records[idx] for idx in sorted(int(i) for i in chosen)]
+    if len(records) != before:
+        print(
+            f"LLM cap: {before} -> {len(records)} строк "
+            f"(ratio={llm_cap_ratio}, weight={llm_weight}, "
+            f"expert_train={expert_train_count}, "
+            f"effective={len(records) * llm_weight:.1f} <= "
+            f"{llm_cap_ratio * expert_train_count:.1f})"
+        )
+    return records
+
+
+def build_split(
+    cutoff_time: datetime | None = None,
+    *,
+    neg_sample_ratio: int = 5,
+    pool_negatives: bool = False,
+    include_llm_labels: bool = False,
+    llm_weight: float | None = None,
+    llm_cap_ratio: float = 1.0,
+    rng_seed: int = 42,
+    split_name: str | None = None,
+):
+    """Собирает train/test для одного временного среза.
+
+    cutoff_time=None: все экспертные метки идут в train (обучение финальной
+    версии), test пустой. При cutoff_time: train — expert ts < cutoff,
+    test — expert ts >= cutoff. Профиль similarity считается только по
+    train-лайкам.
+    """
+    if llm_weight is None:
+        llm_weight = LLM_LABEL_WEIGHT
+    if llm_weight <= 0:
+        include_llm_labels = False
+
+    experts = _load_experts()
+    if not experts:
+        raise RuntimeError("Нет экспертных меток liked/skipped для обучения.")
+    if cutoff_time is None:
+        train_experts = experts
+        test_experts = []
+    else:
+        train_experts = [r for r in experts if r["ts"] < cutoff_time]
+        test_experts = [r for r in experts if r["ts"] >= cutoff_time]
+
+    profile = _build_profile(
+        [r for r in train_experts if r["expert_status"] == "liked"]
+    )
+
+    train_records = []
+    for row in train_experts:
+        features = _row_features(row, profile)
+        train_records.append({
+            **features,
+            "target": 1 if row["expert_status"] == "liked" else 0,
+            "ts": row["ts"],
+            "is_sampled": False,
+            "label_source": "expert",
+            "sample_weight": 1.0,
+            "llm_score": None,
+            "llm_status": None,
+            "expert_status": row["expert_status"],
+            "created_at": row["created_at"],
+        })
+
+    test_records = []
+    for row in test_experts:
+        features = _row_features(row, profile)
+        test_records.append({
+            **features,
+            "target": 1 if row["expert_status"] == "liked" else 0,
+            "ts": row["ts"],
+            "is_sampled": False,
+            "label_source": "expert",
+            "sample_weight": 1.0,
+            "llm_score": None,
+            "llm_status": None,
+            "expert_status": row["expert_status"],
+            "created_at": row["created_at"],
+        })
+
+    # Популярность эксперта в train (для baseline_rank); тестовые события
+    # не могут иметь train-лайков, поэтому это честный cold-start baseline.
+    train_like_counts = {}
+    for row in train_experts:
+        if row["expert_status"] == "liked":
+            key = int(row["id"])
+            train_like_counts[key] = train_like_counts.get(key, 0) + 1
+    for rec in test_records:
+        rec["expert_likes"] = 0
+    for rec in train_records:
+        rec["expert_likes"] = train_like_counts.get(int(rec["id"]), 0)
+
+    rng = np.random.default_rng(int(rng_seed))
+    expert_count_for_negatives = len(experts)
+    limit = int(expert_count_for_negatives) * int(neg_sample_ratio)
+    sampled_raw = _load_sampled_rows(
+        cutoff_time,
+        limit,
+        pool_negatives,
+        rng,
+        exclude_llm_labeled=bool(include_llm_labels),
+    )
+    for row in sampled_raw:
+        features = _row_features(row, profile)
+        train_records.append({
+            **features,
+            "target": 0,
+            "ts": row["created_at"],
+            "is_sampled": True,
+            "label_source": "sampled",
+            "sample_weight": 1.0,
+            "llm_score": None,
+            "llm_status": None,
+            "expert_status": None,
+            "created_at": row["created_at"],
+        })
+
+    llm_count = 0
+    if include_llm_labels:
+        llm_raw = _load_llm_rows(cutoff_time)
+        llm_records = _parse_llm_rows(
+            llm_raw,
+            profile,
+            llm_weight,
+            len(train_experts),
+            llm_cap_ratio,
+            rng,
+        )
+        llm_count = len(llm_records)
+        for rec in llm_records:
+            rec["created_at"] = rec["ts"]
+            rec["expert_status"] = None
+        train_records.extend(llm_records)
+
+    train_df = pd.DataFrame(train_records)
+    test_df = pd.DataFrame(test_records)
+    meta = {
+        "split": split_name,
+        "cutoff_time": cutoff_time.isoformat() if cutoff_time else None,
+        "expert_rows_total": len(experts),
+        "expert_train": len(train_experts),
+        "expert_test": len(test_experts),
+        "expert_test_liked": sum(
+            1 for r in test_experts if r["expert_status"] == "liked"
+        ),
+        "expert_test_skipped": sum(
+            1 for r in test_experts if r["expert_status"] == "skipped"
+        ),
+        "sampled_train": len(sampled_raw),
+        "llm_train": llm_count,
+        "llm_weight": float(llm_weight) if include_llm_labels else 0.0,
+        "llm_cap_ratio": float(llm_cap_ratio) if include_llm_labels else 0.0,
+        "include_llm_labels": bool(include_llm_labels),
+        "neg_sample_ratio": int(neg_sample_ratio),
+        "pool_negatives": bool(pool_negatives),
+        "train_rows": len(train_df),
+        "test_rows": len(test_df),
+        "profile_likes": (
+            sum(1 for r in train_experts if r["expert_status"] == "liked")
+            if profile is not None else 0
+        ),
+    }
+    if split_name:
+        print(
+            f"[{split_name}] cutoff={meta['cutoff_time']} | train={len(train_df)} "
+            f"(expert={len(train_experts)}, sampled={len(sampled_raw)}, "
+            f"llm={llm_count}) | test={len(test_df)} "
+            f"(liked={meta['expert_test_liked']}, "
+            f"skipped={meta['expert_test_skipped']})"
+        )
+    return train_df, test_df, meta
 
 
 def build_dataset(
@@ -21,164 +383,37 @@ def build_dataset(
     pool_negatives: bool = False,
     include_llm_labels: bool = False,
     llm_weight: float | None = None,
+    llm_cap_ratio: float = 1.0,
+    rng_seed: int = 42,
 ):
-    """Собирает датасет ранкера.
+    """Полный train-датасет без временного разбиения (для финальной версии)."""
+    train_df, _test_df, _meta = build_split(
+        cutoff_time=None,
+        neg_sample_ratio=neg_sample_ratio,
+        pool_negatives=pool_negatives,
+        include_llm_labels=include_llm_labels,
+        llm_weight=llm_weight,
+        llm_cap_ratio=llm_cap_ratio,
+        rng_seed=rng_seed,
+        split_name="full",
+    )
+    return train_df
 
-    Основные метки — expert_status (liked/skipped), вес 1.0. Псевдо-метки
-    llm_status (like/skip) добавляются только при include_llm_labels=True и
-    только для событий с expert_status IS NULL, с пониженным весом
-    (warm-start); события с экспертной меткой llm_status не переопределяют.
+
+def temporal_cutoffs(experts=None):
+    """Границы временных срезов по labeled_at экспертных меток.
+
+    Возвращает dict имя -> cutoff (naive datetime). Границы 60/40, 70/30,
+    80/20 считаются по квантилям времени экспертной метки; плюс фикс.
+    срез «до/после 22.12» (2026-12-22 00:00:00).
     """
-    if llm_weight is None:
-        llm_weight = LLM_LABEL_WEIGHT
-
-    # 1. Берем размеченные экспертом данные
-    with engine.begin() as conn:
-        labeled_rows = conn.execute(text("""
-            SELECT id, expert_status, category, city, start_date, embedding, created_at
-            FROM events 
-            WHERE expert_status IN ('liked', 'skipped')
-            ORDER BY created_at
-        """)).mappings().all()
-
-    print(f"Найдено {len(labeled_rows)} экспертно размеченных записей.")
-    if len(labeled_rows) == 0:
-        return None
-
-    # 2. Считаем профиль пользователя (средний вектор лайков)
-    liked_vecs = []
-    for row in labeled_rows:
-        if row['expert_status'] == 'liked' and row['embedding']:
-            vec = json.loads(row['embedding']) if isinstance(row['embedding'], str) else row['embedding']
-            liked_vecs.append(vec)
-
-    if liked_vecs:
-        user_profile = np.mean(liked_vecs, axis=0)
-        print("Профиль пользователя построен.")
-    else:
-        user_profile = None
-        print("Нет лайков. Профиль не построен.")
-
-    dataset = []
-    for row in labeled_rows:
-        # Считаем similarity
-        if user_profile is not None and row['embedding']:
-            emb = json.loads(row['embedding']) if isinstance(row['embedding'], str) else row['embedding']
-            similarity = cosine_similarity(emb, user_profile)
-        else:
-            similarity = 0.0
-
-        dataset.append({
-            "event_id": row['id'],
-            "is_contemporary": 1 if row['category'] == 'Современное искусство' else 0,
-            "is_spb": 1 if row['city'] == 'Санкт-Петербург' else 0,
-            "has_date": 1 if row['start_date'] else 0,
-            "similarity": similarity,  # <-- НОВЫЙ ПРИЗНАК
-            "target": 1 if row['expert_status'] == 'liked' else 0,
-            "created_at": row['created_at'],
-            "is_sampled": False,
-            "label_source": "expert",
-            "sample_weight": 1.0,
-            "llm_score": None,
-        })
-
-    # 2b. Псевдо-метки LLM — только для событий без expert_status и
-    # пониженным весом (warm-start, не вместо эксперта).
-    if include_llm_labels:
-        with engine.begin() as conn:
-            llm_rows = conn.execute(text("""
-                SELECT id, llm_status, llm_score, category, city,
-                       start_date, embedding, created_at
-                FROM events
-                WHERE expert_status IS NULL
-                  AND llm_status IN ('like', 'skip')
-                  AND embedding IS NOT NULL
-                ORDER BY created_at, id
-            """)).mappings().all()
-        print(
-            f"Найдено {len(llm_rows)} LLM-псевдо-меток "
-            f"(вес={llm_weight})."
-        )
-        for row in llm_rows:
-            if user_profile is not None and row['embedding']:
-                emb = json.loads(row['embedding']) if isinstance(row['embedding'], str) else row['embedding']
-                similarity = cosine_similarity(emb, user_profile)
-            else:
-                similarity = 0.0
-            dataset.append({
-                "event_id": row['id'],
-                "is_contemporary": 1 if row['category'] == 'Современное искусство' else 0,
-                "is_spb": 1 if row['city'] == 'Санкт-Петербург' else 0,
-                "has_date": 1 if row['start_date'] else 0,
-                "similarity": similarity,
-                "target": 1 if row['llm_status'] == 'like' else 0,
-                "created_at": row['created_at'],
-                "is_sampled": False,
-                "label_source": "llm",
-                "sample_weight": float(llm_weight),
-                "llm_score": row['llm_score'],
-            })
-
-    # 3. Негативное сэмплирование (опционально)
-    if neg_sample_ratio > 0:
-        limit = len(labeled_rows) * neg_sample_ratio
-        with engine.begin() as conn:
-            if pool_negatives:
-                # Hard negatives: только актуальный пул (как в retrieval.py),
-                # чтобы модель училась различать близких кандидатов выдачи.
-                today_dt = datetime.combine(date.today(), time.min)
-                unlabeled_rows = conn.execute(text(f"""
-                    SELECT id, category, city, start_date, embedding
-                    FROM events
-                    WHERE expert_status IS NULL
-                      AND llm_status IS NULL
-                      AND embedding IS NOT NULL
-                      AND (
-                          start_date >= :today
-                          OR COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) >= :today
-                      )
-                      AND (
-                          end_date IS NULL
-                          OR end_date <= start_date + {MAX_EVENT_DURATION_SQL}
-                      )
-                    ORDER BY RANDOM()
-                    LIMIT :limit
-                """), {"limit": limit, "today": today_dt}).mappings().all()
-            else:
-                unlabeled_rows = conn.execute(text("""
-                    SELECT id, category, city, start_date, embedding
-                    FROM events
-                    WHERE expert_status IS NULL
-                      AND llm_status IS NULL
-                      AND embedding IS NOT NULL
-                    ORDER BY RANDOM()
-                    LIMIT :limit
-                """), {"limit": limit}).mappings().all()
-
-        neg_source = "актуальный пул (hard negatives)" if pool_negatives else "архив"
-        print(f"Добавлено {len(unlabeled_rows)} негативов ({neg_source}).")
-
-        for row in unlabeled_rows:
-            if user_profile is not None and row['embedding']:
-                emb = json.loads(row['embedding']) if isinstance(row['embedding'], str) else row['embedding']
-                similarity = cosine_similarity(emb, user_profile)
-            else:
-                similarity = 0.0
-
-            dataset.append({
-                "event_id": row['id'],
-                "is_contemporary": 1 if row['category'] == 'Современное искусство' else 0,
-                "is_spb": 1 if row['city'] == 'Санкт-Петербург' else 0,
-                "has_date": 1 if row['start_date'] else 0,
-                "similarity": similarity,
-                "target": 0,
-                "created_at": None,
-                "is_sampled": True,
-                "label_source": "sampled",
-                "sample_weight": 1.0,
-                "llm_score": None,
-            })
-
-    df = pd.DataFrame(dataset)
-    print(f"Итоговый датасет: {len(df)} записей.")
-    return df
+    rows = experts if experts is not None else _load_experts()
+    timestamps = sorted(r["ts"] for r in rows)
+    cutoffs = {}
+    if not timestamps:
+        return cutoffs
+    for name, frac in (("60/40", 0.6), ("70/30", 0.7), ("80/20", 0.8)):
+        idx = min(len(timestamps) - 1, max(0, int(round(len(timestamps) * frac))))
+        cutoffs[name] = timestamps[idx]
+    cutoffs["before_after_22_12"] = datetime(2026, 12, 22, 0, 0, 0)
+    return cutoffs

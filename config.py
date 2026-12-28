@@ -33,4 +33,21 @@ SYNTHETIC_USER_ID_MIN = 9_000_000_000
 SYNTHETIC_USER_ID_MAX = 9_999_999_999
 SYNTHETIC_SOURCE = "synthetic"
 
+# Версионный ранкер (CatBoost). В прод не включается, пока не пройден
+# гейт качества на экспертных метках: RANKER_ENABLED=False → baseline.
+RANKER_ENABLED = False
+# Пусто — брать активную версию из models/registry.json (или baseline,
+# если активной/одобренной версии нет). Можно закрепить "ranker_v1".
+RANKER_VERSION = ""
+RANKER_MODELS_DIR = "models"
+# Критерий промоута: CatBoost выше baseline на всех срезах (минимум
+# RANKER_MIN_SPLITS срезов) и средний прирост NDCG@10 >= порога.
+RANKER_MIN_NDCG_GAIN = 0.02
+RANKER_MIN_SPLITS = 3
+
+# Collaborative-кандидаты (ItemKNN/ALS) — только за флагом и только по
+# реальным пользователям; синтетика в прод-выдачу не попадает.
+COLLAB_ENABLED = False
+COLLAB_MIN_REAL_USERS = 3
+
 

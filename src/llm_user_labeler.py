@@ -14,6 +14,8 @@
 
 import argparse
 import json
+import math
+import time
 
 import ollama
 from sqlalchemy import text
@@ -271,6 +273,17 @@ def _rate_batch(model: str, profile_text: str, rows):
     return labels
 
 
+def _format_eta(seconds: float | None) -> str:
+    if seconds is None or seconds < 0 or math.isinf(seconds):
+        return "?"
+    seconds = int(seconds)
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}ч{minutes:02d}м"
+    return f"{minutes}м{secs:02d}с"
+
+
 def label_events(
     user_id: int = DEFAULT_USER_ID,
     model: str | None = None,
@@ -279,6 +292,7 @@ def label_events(
     all_events: bool = False,
     reprocess: bool = False,
     dry_run: bool = False,
+    progress_every: int = 1,
 ):
     model = model or str(config.LLM_MODEL_NAME)
     profile_text, profile_counts = build_user_profile(user_id)
@@ -296,68 +310,88 @@ def label_events(
         f"{', весь пул' if all_events else ', актуальный пул'})."
     )
     if not rows:
-        print("Нечего размечать.")
+        print("Нечего размечать (resume: неразмеченных событий нет).")
         return {"selected": 0, "labeled": 0}
 
     batch_size = max(1, int(batch_size))
+    progress_every = max(1, int(progress_every))
     counts = {"like": 0, "skip": 0, "uncertain": 0}
     labeled_total = 0
     errors = 0
+    processed = 0
+    total_batches = math.ceil(len(rows) / batch_size)
+    t0 = time.monotonic()
 
-    for start in range(0, len(rows), batch_size):
+    for batch_idx, start in enumerate(range(0, len(rows), batch_size), 1):
         chunk = rows[start:start + batch_size]
         labels = _rate_batch(model, profile_text, chunk)
+        processed += len(chunk)
         if not labels:
             errors += len(chunk)
             print(
                 f"  Пачка {start + 1}..{start + len(chunk)}: "
                 "метки не получены, оставляю без изменений."
             )
-            continue
-        if not dry_run:
-            with engine.begin() as conn:
-                for event_id, label in labels.items():
-                    result = conn.execute(
-                        text("""
-                            UPDATE events
-                            SET llm_status = :status,
-                                llm_score = :score,
-                                llm_model = :model,
-                                llm_labeled_at = CURRENT_TIMESTAMP
-                            WHERE id = :id
-                              AND expert_status IS NULL
-                        """),
-                        {
-                            "id": int(event_id),
-                            "status": label["status"],
-                            "score": float(label["score"]),
-                            "model": model[:200],
-                        },
-                    )
-                    if result.rowcount:
-                        labeled_total += 1
         else:
-            labeled_total += len(labels)
-        for label in labels.values():
-            counts[label["status"]] += 1
-        missing = len(chunk) - len(labels)
-        errors += missing
-        print(
-            f"  Пачка {start + 1}..{start + len(chunk)}: "
-            f"размечено {len(labels)}, пропущено {missing}"
-        )
+            if not dry_run:
+                with engine.begin() as conn:
+                    for event_id, label in labels.items():
+                        result = conn.execute(
+                            text("""
+                                UPDATE events
+                                SET llm_status = :status,
+                                    llm_score = :score,
+                                    llm_model = :model,
+                                    llm_labeled_at = CURRENT_TIMESTAMP
+                                WHERE id = :id
+                                  AND expert_status IS NULL
+                            """),
+                            {
+                                "id": int(event_id),
+                                "status": label["status"],
+                                "score": float(label["score"]),
+                                "model": model[:200],
+                            },
+                        )
+                        if result.rowcount:
+                            labeled_total += 1
+            else:
+                labeled_total += len(labels)
+            for label in labels.values():
+                counts[label["status"]] += 1
+            missing = len(chunk) - len(labels)
+            errors += missing
+            if batch_idx == 1 or batch_idx % progress_every == 0 or processed >= len(rows):
+                elapsed = time.monotonic() - t0
+                rate = processed / elapsed if elapsed > 0 else 0.0
+                eta = (len(rows) - processed) / rate if rate > 0 else None
+                pct = 100.0 * processed / len(rows)
+                print(
+                    f"  Пачка {start + 1}..{start + len(chunk)} "
+                    f"[{batch_idx}/{total_batches}, {processed}/{len(rows)} "
+                    f"{pct:.1f}%]: размечено {len(labels)}, пропущено {missing} | "
+                    f"like={counts['like']} skip={counts['skip']} "
+                    f"uncertain={counts['uncertain']} errors={errors} | "
+                    f"прошло {_format_eta(elapsed)}, "
+                    f"{rate:.2f} соб/с, ETA {_format_eta(eta)}",
+                    flush=True,
+                )
 
+    elapsed = time.monotonic() - t0
     print(
         f"Итого: выбрано {len(rows)}, размечено {labeled_total} "
         f"(like={counts['like']}, skip={counts['skip']}, "
-        f"uncertain={counts['uncertain']}), ошибок/пропусков {errors}"
-        + (" [dry-run: БД не изменялась]" if dry_run else "")
+        f"uncertain={counts['uncertain']}), ошибок/пропусков {errors}, "
+        f"время {_format_eta(elapsed)}"
+        + (" [dry-run: БД не изменялась]" if dry_run else ""),
+        flush=True,
     )
     return {
         "selected": len(rows),
         "labeled": labeled_total,
         "counts": counts,
         "errors": errors,
+        "elapsed_s": round(elapsed, 1),
     }
 
 
@@ -379,7 +413,14 @@ if __name__ == "__main__":
         action="store_true",
         help="все события без expert_status/embedding, а не только актуальный пул",
     )
-    parser.add_argument(
+    resume_group = parser.add_mutually_exclusive_group()
+    resume_group.add_argument(
+        "--resume",
+        action="store_true",
+        help="продолжить с неразмеченных событий (llm_status IS NULL; "
+             "это поведение по умолчанию)",
+    )
+    resume_group.add_argument(
         "--reprocess",
         action="store_true",
         help="переоценить уже имеющие llm_status",
@@ -388,6 +429,12 @@ if __name__ == "__main__":
         "--dry-run",
         action="store_true",
         help="получить метки, но не писать в БД",
+    )
+    parser.add_argument(
+        "--progress-every",
+        type=int,
+        default=1,
+        help="печатать прогресс/ETA каждые N пачек (по умолчанию 1)",
     )
     args = parser.parse_args()
     label_events(
@@ -398,4 +445,5 @@ if __name__ == "__main__":
         all_events=args.all,
         reprocess=args.reprocess,
         dry_run=args.dry_run,
+        progress_every=args.progress_every,
     )

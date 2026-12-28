@@ -53,3 +53,6 @@ backups/
 Thumbs.db
 *.bak
 *.tmp
+
+# Версионные модели ранкера (генерируются train_ranker.py)
+models/

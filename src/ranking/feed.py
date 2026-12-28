@@ -27,7 +27,11 @@ from config import (
     SYNTHETIC_USER_ID_MAX,
     SYNTHETIC_USER_ID_MIN,
 )
-from src.ranking.retrieval import profile_similarity
+from src.ranking import predictor
+from src.ranking.retrieval import (
+    profile_similarity,
+    retrieve_collaborative_candidates,
+)
 from src.ranking.serving import (
     _aliases_of,
     _duplicate_priority,
@@ -515,7 +519,20 @@ def _build_explanation(
     else:
         score = float(expert_likes)
 
-    return {
+    model_version = event.get("model_version")
+    if not model_version:
+        try:
+            model_version = predictor.get_active_model_version()
+        except Exception:
+            model_version = predictor.BASELINE_VERSION
+    ranker_score = event.get("ranker_score")
+    if ranker_score is not None:
+        try:
+            ranker_score = round(float(ranker_score), 4)
+        except (TypeError, ValueError):
+            ranker_score = None
+
+    result = {
         "mode": mode,
         "score": score,
         "similarity": similarity_val,
@@ -528,7 +545,11 @@ def _build_explanation(
         "expert_likes": expert_likes,
         "tags": tags,
         "matched_tags": matched_tags,
+        "model_version": model_version,
     }
+    if ranker_score is not None:
+        result["ranker_score"] = ranker_score
+    return result
 
 
 def _load_interacted_event_ids(user_id: int) -> set[int]:
@@ -665,17 +686,137 @@ def rank_candidates(
     city: str = DEFAULT_CITY,
     today: date | None = None,
 ):
-    """Интерфейс второго этапа ранжирования (сейчас identity).
+    """Второй этап стадии ранжирования: версионный CatBoost или baseline.
 
-    На вход приходят уже отфильтрованные и дедуплицированные кандидаты
-    с полями similarity, expert_likes, category, city, start_date/end_date.
-    Пока просто возвращает их в текущем порядке (retrieval-only).
-    Позже сюда можно подключить CatBoost или rule-based ранкер: обучить
-    на expert_status/user_interactions и пересортировать список, добавив
-    поле score. Важно сохранить возврат списка событий, чтобы get_feed()
-    продолжил строить explain для верхушки.
+    При RANKER_ENABLED=True и доступной активной версии пересортировывает
+    кандидатов по CatBoost-score (4 признака: is_contemporary, is_spb,
+    has_date, similarity). При любой ошибке (флаг выключен, нет модели/реестра,
+    нет catboost/pandas, ошибка инференса) возвращает исходный порядок как
+    baseline. На каждое событие ставится model_version ("ranker_vN" или
+    "baseline") — он попадает в explain и user_interactions.meta.
     """
-    return list(events)
+    events = list(events)
+    version = predictor.BASELINE_VERSION
+    try:
+        active = predictor.get_active_model_version()
+        if active != predictor.BASELINE_VERSION and events:
+            similarities = [
+                (
+                    float(event["similarity"])
+                    if event.get("similarity") is not None
+                    else 0.0
+                )
+                for event in events
+            ]
+            scores = predictor.predict_batch(events, similarities=similarities)
+            if scores is not None and len(scores) == len(events):
+                indexed = list(enumerate(events))
+                indexed.sort(key=lambda pair: (-float(scores[pair[0]]), pair[0]))
+                for idx, event in indexed:
+                    event["ranker_score"] = float(scores[idx])
+                events = [event for _idx, event in indexed]
+                version = active
+    except Exception as e:
+        print(
+            f"feed: ошибка ранкера ({e}); остаюсь на baseline.",
+            flush=True,
+        )
+        version = predictor.BASELINE_VERSION
+    for event in events:
+        try:
+            event["model_version"] = version
+        except Exception:
+            pass
+    return events
+
+
+def _merge_collaborative_candidates(
+    events: list[dict],
+    user_id: int,
+    exclude_ids: set[int],
+    city: str,
+) -> list[dict]:
+    """Добавляет collaborative-кандидатов к content-based пулу (за флагом).
+
+    При COLLAB_ENABLED=False, нехватке реальных пользователей, любой ошибке
+    или отсутствии кандидатов возвращает исходный список без изменений
+    (fallback на content-based).
+    """
+    try:
+        collab = retrieve_collaborative_candidates(
+            user_id,
+            limit=50,
+            exclude_ids=exclude_ids,
+            city=city,
+        )
+        if not collab:
+            return events
+        known_ids = {int(event["id"]) for event in events}
+        scores_by_id = {}
+        for item in collab:
+            try:
+                event_id = int(item["id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if event_id in known_ids or event_id in exclude_ids:
+                continue
+            scores_by_id[event_id] = float(item.get("collaborative_score") or 0.0)
+        if not scores_by_id:
+            return events
+        ids = sorted(scores_by_id)
+        placeholders = ", ".join(f":id{i}" for i in range(len(ids)))
+        params = {f"id{i}": event_id for i, event_id in enumerate(ids)}
+        sql = text(f"""
+            SELECT e.id, e.title, e.url, e.summary, e.category,
+                   {_EFFECTIVE_CITY_SQL} AS city,
+                   e.address, e.start_date, e.end_date, e.image_url,
+                   e.vk_photo_attachment,
+                   e.source, e.source_id, e.raw_text, e.published_at,
+                   e.image_start_date, e.image_end_date, e.image_dates_text,
+                   NULL::double precision AS similarity,
+                   0 AS expert_likes
+            FROM events e
+            WHERE e.id IN ({placeholders})
+              AND e.embedding IS NOT NULL
+              AND (e.expert_status IS NULL OR e.expert_status <> 'rejected')
+              AND {ACTUAL_POOL_SQL}
+              AND (
+                  e.end_date IS NULL
+                  OR e.end_date <= e.start_date + INTERVAL '2 years'
+              )
+              AND (
+                  {_EFFECTIVE_CITY_SQL} = :city
+                  OR (:city = 'Санкт-Петербург'
+                      AND {_EFFECTIVE_CITY_SQL} = 'СПб')
+              )
+        """)
+        with engine.connect() as conn:
+            rows = [
+                dict(row)
+                for row in conn.execute(sql, params).mappings().all()
+            ]
+        extra = []
+        for row in rows:
+            if _is_llm_garbage(row) or _is_dated_vk_post(row):
+                continue
+            row["collaborative_score"] = scores_by_id.get(int(row["id"]), 0.0)
+            row["source_collab"] = "collaborative"
+            extra.append(row)
+        if not extra:
+            return events
+        extra.sort(
+            key=lambda row: (
+                -float(row.get("collaborative_score") or 0.0),
+                int(row["id"]),
+            )
+        )
+        return events + extra
+    except Exception as e:
+        print(
+            f"feed: collaborative недоступен ({e}); fallback на content-based.",
+            flush=True,
+        )
+        return events
 
 
 def get_feed(
@@ -704,6 +845,7 @@ def get_feed(
         exclude,
         city=city,
     )
+    events = _merge_collaborative_candidates(events, user_id, exclude, city)
     events = rank_candidates(
         events,
         mode,

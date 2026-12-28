@@ -26,10 +26,61 @@ from catboost import CatBoostClassifier
 from sklearn.metrics import ndcg_score, roc_auc_score
 from sqlalchemy import text
 
+import config
 from src.database.db import engine
+from src.ranking import retrieval
 from src.ranking.collab import ALSModel, ItemKNNModel
 
 _POSITIVE_ACTIONS = ("like", "click")
+
+
+def check_collab_gate() -> dict:
+    """Проверка гейта collaborative: флаг, число реальных пользователей,
+    синтетика не смешивается с реальными, fallback при выключенном флаге."""
+    with engine.connect() as conn:
+        real_users = conn.execute(text("""
+            SELECT count(DISTINCT user_id)
+            FROM user_interactions
+            WHERE is_synthetic = FALSE
+        """)).scalar() or 0
+        synthetic_users = conn.execute(text("""
+            SELECT count(DISTINCT user_id)
+            FROM user_interactions
+            WHERE is_synthetic = TRUE
+        """)).scalar() or 0
+        sample_user = conn.execute(text("""
+            SELECT user_id
+            FROM user_interactions
+            WHERE is_synthetic = FALSE
+            ORDER BY user_id
+            LIMIT 1
+        """)).scalar()
+    enabled = bool(getattr(config, "COLLAB_ENABLED", False))
+    min_users = int(getattr(config, "COLLAB_MIN_REAL_USERS", 3))
+    result = None
+    if sample_user is not None:
+        result = retrieval.retrieve_collaborative_candidates(
+            int(sample_user), limit=5
+        )
+    print(
+        f"Гейт collaborative: COLLAB_ENABLED={enabled}, "
+        f"COLLAB_MIN_REAL_USERS={min_users}, реальных пользователей={real_users}, "
+        f"синтетических пользователей={synthetic_users}, "
+        f"кандидатов для user={sample_user}: "
+        f"{len(result) if result else 0}"
+        + (
+            " (выключен/недостаточно реальных — fallback на content-based)"
+            if result is None
+            else ""
+        )
+    )
+    return {
+        "enabled": enabled,
+        "min_real_users": min_users,
+        "real_users": int(real_users),
+        "synthetic_users": int(synthetic_users),
+        "candidates": len(result) if result else 0,
+    }
 
 
 def _load_synthetic_interactions():
@@ -316,6 +367,7 @@ if __name__ == "__main__":
     parser.add_argument("--k", type=int, default=10)
     args = parser.parse_args()
     if args.command in ("collab", "all"):
+        check_collab_gate()
         check_collab(limit_k=args.k)
     if args.command in ("ranker", "all"):
         check_ranker()

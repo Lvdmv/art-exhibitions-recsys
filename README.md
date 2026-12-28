@@ -67,7 +67,7 @@ Serving:
 
 В персональной выдаче (`src/ranking/feed.py`) пул дополнительно отсекает уже прошедшие события: `end_date < CURRENT_DATE` не показывается даже при недавнем `start_date` (события, заканчивающиеся сегодня, остаются до конца дня; при `end_date IS NULL` допускаются начавшиеся за последние 7 дней). События старше 12 месяцев исключаются.
 
-Второй этап ранжирования вынесен в интерфейс `feed.rank_candidates(events, mode, user_id, profile_tags, city, today)` — сейчас это identity (retrieval-only). Второй источник кандидатов — `retrieval.retrieve_collaborative_candidates(...)`, пока возвращает `None`. Оба хука оставлены под будущие ALS/ItemKNN и CatBoost/rule-based ранкер; сейчас они не подключены.
+Второй этап ранжирования — `feed.rank_candidates(events, mode, user_id, profile_tags, city, today)`: при `config.RANKER_ENABLED=True` и наличии активной версии в `models/registry.json` пересортировывает кандидатов по CatBoost-score (4 признака: `is_contemporary`, `is_spb`, `has_date`, `similarity`), при любой ошибке/выключенном флаге остаётся текущий порядок (baseline). На события ставится `model_version` (`ranker_vN` или `baseline`), он попадает в `explain` и `user_interactions.meta` для всех действий (`view`/`click`/`like`/`skip`). Второй источник кандидатов — `retrieval.retrieve_collaborative_candidates(...)`: работает только при `COLLAB_ENABLED=True` и не менее `COLLAB_MIN_REAL_USERS=3` реальных пользователей (`is_synthetic=FALSE`), иначе `None` (fallback на content-based). Сейчас оба флага выключены (`RANKER_ENABLED=False`, `COLLAB_ENABLED=False`).
 
 Город VK-события определяется по сообществу (`VK_GROUP_CITIES` в `galleries_config.py`) и **приоритетнее LLM**: парсер VK при каждом парсинге передаёт город из маппинга, а `insert_event` для `source='vk'` с известным доменом перезаписывает `city` (в том числе ранее записанный LLM). Для неизвестных доменов (`vk_group_49`, `vk_group_21`) маппинга нет — прежний `city` сохраняется. `feed.py` использует тот же приоритет в SQL/Python (маппинг поверх `events.city`), для не-VK и неизвестных доменов — сохранённый `city`. Для уже накопленных записей есть идемпотентный бэкфилл: он перезаписывает все расхождения `city` с маппингом у известных доменов (логируя `old -> mapped`), неизвестные домены не трогает:
 
@@ -76,7 +76,7 @@ python -m src.backfill_vk_city --dry-run
 python -m src.backfill_vk_city            # --verbose по умолчанию, --quiet скрывает лог
 ```
 
-Ранкер CatBoost (`src/ranking/predictor.py`, `ranker_model.pkl`, `catboost_info/`) — **задел под будущее ранжирование**: он обучается `train_ranker.py`, но в текущей выдаче не используется. Перед подключением надо исправить рассинхрон признаков (обучение на 4, `predictor.py` строит 3).
+Ранкер CatBoost версионируется в `models/` (gitignored): `models/ranker_vN/model.cbm`, `models/ranker_vN/metadata.json`, `models/registry.json` (все версии, активная, метрики по временным срезам, baselines, признаки, параметры CatBoost, вес/кап LLM, число экспертных меток, решение `promoted`/`rejected`). `src/ranking/predictor.py` лениво загружает модель по `config.RANKER_VERSION` или `registry.active_version`; при `RANKER_ENABLED=False` (текущий прод) и любых ошибках инференса используется baseline. Прод-флаг при промоуте автоматически не включается. Откат: `python -m src.ranking.model_registry rollback baseline|ranker_vN` (или `config.RANKER_VERSION` / `RANKER_ENABLED`). Подробнее — раздел «Обучение ранкера».
 
 ---
 
@@ -174,7 +174,7 @@ python -m src.bot.vk_recs_bot
 
 Боту разметки нужен отдельный токен сообщества `VK_RECS_GROUP_TOKEN`: два процесса не могут одновременно использовать один токен в long-poll. Повторный запуск бота с тем же токеном блокируется loopback-портом.
 
-Бот выдачи присылает по одной карточке за сообщение (с афишей, если есть `image_url`) и кнопками «Читать анонс» (`click` + короткий ответ со ссылкой), «❤️ Нравится» (`like`), «Пропустить» (`skip`), «🔍 Почему?» (объяснение показа), «Следующая» и «🔄 Обновить». Новая карточка приходит только по явному нажатию «Следующая» (сессионные `exclude_ids`, без повторов) или «🔄 Обновить» (сброс очереди и пересчёт выдачи); like/skip только пишутся в `user_interactions` с `source='vk_bot'` и показывают snackbar, а click сохраняет контекст `meta` (`has_image`/`has_summary`/`summary_len`). При показе, like, skip и click в `meta` также пишутся причины/метрики ранжирования (`mode`, `score`, `similarity`, `city`, `city_match`, `days_left`, `days_to_start`, `start_date`, `end_date`, `expert_likes`, `tags`, `matched_tags`). «🔍 Почему?» показывает числовые причины: сходство с профилем (cosine) или популярность/дату для cold-start, город, сколько дней осталось до окончания, лайки эксперта и совпадение тегов с профилем. Выдача (`src/ranking/feed.py::get_feed`) работает по актуальному пулу СПб: при отсутствии click/like — cold-start по лайкам эксперта и дате начала, иначе — content-based по среднему текстовому и CLIP-профилю пользователя (`like` весит 4, `click` — 1; шумные click по карточкам без афиши и короткого описания не учитываются; в профиль попадают только действия из `source='vk_bot'`, рабочая разметка `vk_recs_bot` в персональный профиль не входит). Фото: attachment кэшируется в `events.vk_photo_attachment` после первой успешной загрузки и дальше отправляется сразу без скачивания; на скачивание+загрузку карточка ждёт не больше 2.5 с, иначе уходит без фото, а загрузка догружается в фоне и заполняет кэш. Синхронные вызовы БД/NumPy в async-хендлерах выполняются через `asyncio.to_thread`. Предпросмотр: `python -m src.bot.vk_bot --preview [USER_ID]`.
+Бот выдачи присылает по одной карточке за сообщение (с афишей, если есть `image_url`) и кнопками «Читать анонс» (`click` + короткий ответ со ссылкой), «❤️ Нравится» (`like`), «Пропустить» (`skip`), «🔍 Почему?» (объяснение показа), «Следующая» и «🔄 Обновить». Новая карточка приходит только по явному нажатию «Следующая» (сессионные `exclude_ids`, без повторов) или «🔄 Обновить» (сброс очереди и пересчёт выдачи); like/skip только пишутся в `user_interactions` с `source='vk_bot'` и показывают snackbar, а click сохраняет контекст `meta` (`has_image`/`has_summary`/`summary_len`). При показе, like, skip и click в `meta` также пишутся причины/метрики ранжирования (`mode`, `score`, `similarity`, `city`, `city_match`, `days_left`, `days_to_start`, `start_date`, `end_date`, `expert_likes`, `tags`, `matched_tags`, `model_version` — `baseline` или активная `ranker_vN`; при активном ранкере также `ranker_score`). «🔍 Почему?» показывает числовые причины: сходство с профилем (cosine) или популярность/дату для cold-start, город, сколько дней осталось до окончания, лайки эксперта, совпадение тегов с профилем и версию ранкера (`model_version`). Выдача (`src/ranking/feed.py::get_feed`) работает по актуальному пулу СПб: при отсутствии click/like — cold-start по лайкам эксперта и дате начала, иначе — content-based по среднему текстовому и CLIP-профилю пользователя (`like` весит 4, `click` — 1; шумные click по карточкам без афиши и короткого описания не учитываются; в профиль попадают только действия из `source='vk_bot'`, рабочая разметка `vk_recs_bot` в персональный профиль не входит). Фото: attachment кэшируется в `events.vk_photo_attachment` после первой успешной загрузки и дальше отправляется сразу без скачивания; на скачивание+загрузку карточка ждёт не больше 2.5 с, иначе уходит без фото, а загрузка догружается в фоне и заполняет кэш. Синхронные вызовы БД/NumPy в async-хендлерах выполняются через `asyncio.to_thread`. Предпросмотр: `python -m src.bot.vk_bot --preview [USER_ID]`.
 
 Очередь разметки берёт только LLM-обогащённые записи (`embedding IS NOT NULL`), применяет фильтры качества выдачи (`_is_llm_garbage`, `_is_dated_vk_post`), исключает дубли уже размеченных событий и схлопывает одноимённые/ссылающиеся на одну выставку посты. Как и в боте выдачи, attachment фото кэшируется в БД (`events.vk_recs_photo_attachment`, отдельно из-за другого токена/сообщества): повторный показ отправляет фото сразу, а на скачивание+загрузку карточка ждёт не больше 1.5 с, иначе уходит без фото с фоновой догрузкой; синхронные вызовы БД/NumPy вынесены в `asyncio.to_thread`.
 
@@ -256,19 +256,34 @@ python -m src.feedback --migrate-expert <VK_USER_ID>
 # Оцениваются события актуального пула с embedding IS NOT NULL и expert_status IS NULL.
 python -m src.llm_user_labeler --dry-run --limit 10
 python -m src.llm_user_labeler --batch-size 8          # модель по умолчанию config.LLM_MODEL_NAME
+python -m src.llm_user_labeler --all --batch-size 8 --resume --progress-every 10
 python -m src.llm_user_labeler --all --reprocess --user-id 1602713
 ```
 
-`--all` берёт все события без `expert_status`/`embedding` (не только актуальный пул), `--reprocess` переоценивает уже размеченные LLM. Ошибки Ollama/JSON и `uncertain` не закрывают очередь и не портят имеющиеся поля; запись идёт только в `llm_*` и только при `expert_status IS NULL`.
+`--all` берёт все события без `expert_status`/`embedding` (не только актуальный пул); `--resume` (поведение по умолчанию) продолжает только неразмеченные (`llm_status IS NULL`), `--reprocess` переоценивает уже размеченные LLM. В лог печатается прогресс/скорость/ETA (`--progress-every N` — раз в N пачек). Ошибки Ollama/JSON оставляют строку в очереди и не портят имеющиеся поля; запись идёт только в `llm_*` и только при `expert_status IS NULL`.
 
-Обучение ранкера с LLM-псевдо-метками (по умолчанию выключено; вес `config.LLM_LABEL_WEIGHT=0.25`, выборка `--llm-weight`):
+### Обучение и версионирование ранкера
 
 ```bash
-python -m src.ranking.train_ranker
-python -m src.ranking.train_ranker --with-llm-labels --llm-weight 0.25
+# Честная временная оценка без сохранения артефактов:
+python -m src.ranking.train_ranker --eval-only
+# Обучение без LLM (v1):
+python -m src.ranking.train_ranker --version ranker_v1 --llm-weight 0
+# С LLM-псевдо-метками (v2, warm-start; uncertain исключён):
+python -m src.ranking.train_ranker --with-llm-labels --llm-weight 0.25 --llm-cap-ratio 1.0
+# Автопереобучение: новая версия, только если с прошлого обучения >= 50 новых экспертных меток
+python -m src.ranking.train_ranker --auto
+# Реестр и откат активной версии в models/registry.json
+python -m src.ranking.model_registry list
+python -m src.ranking.model_registry show ranker_v1
+python -m src.ranking.model_registry rollback baseline
 ```
 
-Экспертные метки всегда приоритетнее: LLM-строки (`llm_status IN ('like','skip')`, без `expert_status`) идут в train с пониженным `sample_weight`, не попадают в тест (тест только по экспертным `liked`/`skipped`) и исключены из случайных негативов. `uncertain` в обучение не берётся.
+Оценка: временные срезы `60/40`, `70/30`, `80/20` по `labeled_at` экспертных меток + фиксированный срез «до/после 22.12» (2026-12-22 00:00). Профиль `similarity` строится только по train-лайкам (без утечки теста), sampled-негативы и LLM-строки берутся только из событий, созданных до cutoff; тест — **только** экспертные `liked`/`skipped` после cutoff (LLM и sampled в тест не попадают). Baselines на том же test: `baseline_similarity` (текущая content-based выдача: similarity+дата), `baseline_rank` (cold-start: популярность эксперта в train+дата) и `baseline_retrieval` (`retrieval.baseline_rank()`). По срезам считается NDCG@10 CatBoost/baselines/дельта, сводка mean/min/max/std.
+
+Экспертные метки всегда приоритетнее: LLM-строки (`llm_status IN ('like','skip')`, без `expert_status`) идут только в train с `sample_weight = --llm-weight` (по умолчанию `config.LLM_LABEL_WEIGHT=0.25`), не попадают в тест; при `--with-llm-labels` события с LLM `like`/`skip` исключаются из sampled-негативов (чтобы не быть одновременно меткой и негативом). Без `--with-llm-labels` LLM-метки не используются, поэтому sampled-негативы не зависят от их статуса. `uncertain` как метка не обучается, но как неразмеченное событие может попасть в sampled-пул. Cap на вклад LLM: суммарный вес LLM-строк <= `--llm-cap-ratio` (по умолчанию 1.0) × вес экспертных train-строк; при превышении LLM-строки детерминированно сабсэмплируются (seed 42).
+
+Гейт промоута: CatBoost выше лучшего baseline **на всех** срезах (минимум `RANKER_MIN_SPLITS=3`) и средний прирост NDCG@10 >= `RANKER_MIN_NDCG_GAIN=0.02`. Иначе версия сохраняется в `models/ranker_vN/` и `registry.json` со статусом `rejected`, а `active_version` не меняется (baseline остаётся); даже при `promoted` продовый `RANKER_ENABLED` автоматически не включается. При малом числе экспертных меток (224) версии — только эксперимент/warm-start.
 
 ### Синтетические пользователи (только для проверок)
 
@@ -280,10 +295,10 @@ python -m src.synthetic_users --users 50 --seed 42 --batch-size 10
 python -m src.synthetic_users --clear                 # удалить всех синтетических пользователей/действия
 ```
 
-Профили генерирует Ollama (`config.LLM_MODEL_NAME`; при ошибке — fallback-персоны), затем скрипт раскладывает `like`/`click`/`skip` по событиям актуального пула. Проверки (не подключены к продовой выдаче; `retrieval.retrieve_collaborative_candidates` по-прежнему `None`):
+Профили генерирует Ollama (`config.LLM_MODEL_NAME`; при ошибке — fallback-персоны), затем скрипт раскладывает `like`/`click`/`skip` по событиям актуального пула. Проверки (не подключены к продовой выдаче; `retrieval.retrieve_collaborative_candidates` работает только за `COLLAB_ENABLED=True` и при >= `COLLAB_MIN_REAL_USERS=3` реальных пользователях, синтетику не использует; `synthetic_check collab` дополнительно печатает состояние гейта collaborative):
 
 ```bash
-# ItemKNN/ALS (src/ranking/collab.py) с holdout и CatBoost на 4 признаках; нужны scipy/sklearn/pandas/catboost
+# ItemKNN/ALS (src/ranking/collab.py, чистый numpy) с holdout и CatBoost на 4 признаках; нужны sklearn/pandas/catboost
 python -m src.synthetic_check collab
 python -m src.synthetic_check ranker
 python -m src.synthetic_check all --k 10
@@ -647,10 +662,11 @@ schtasks /Create /TN "ArtExhibitionsBackup" /SC DAILY /ST 04:17 /RL LIMITED `
 - [x] Гибридный retrieval (текст + CLIP), дедупликация дублей, фильтр `rejected`.
 - [x] VK-бот выдачи и VK-бот разметки.
 - [x] Автоматический ежедневный запуск через Airflow.
-- [x] Хуки под будущее ранжирование: `rank_candidates` (identity) и `retrieve_collaborative_candidates` (`None`).
+- [x] Версионный ранкер CatBoost (`models/registry.json`, `predictor.py`, `train_ranker.py`): честные временные срезы + baselines + гейт; `RANKER_ENABLED=False` (baseline) до стабильного прироста; `model_version` в explain/meta; откат через CLI/флаг.
+- [x] Collaborative-кандидаты (ItemKNN на numpy) за `COLLAB_ENABLED=False` и `COLLAB_MIN_REAL_USERS=3`, только по реальным `user_interactions`; fallback на content-based.
 - [ ] Веса text/CLIP (`IMAGE_SIMILARITY_WEIGHT`) пересчитать по leave-one-user-out, когда появится несколько пользователей (сейчас 0.5; 0.6/0.4 — только после накопления skip/лайков).
-- [ ] Collaborative-кандидаты (ALS / ItemKNN) в `retrieve_collaborative_candidates` и объединение с content-based пулом (нужно несколько пользователей и сотни пересечений).
-- [ ] CatBoost или rule-based ранкер внутри `rank_candidates` (обучение на `expert_status` + `user_interactions`; rule-based бонусы тег/`expert_likes`/`days_left` сейчас не включаем — переобучение на 1 пользователе).
+- [ ] Включить collaborative в прод после накопления >= 3 реальных пользователей и сотен пересечений (метрики проверить на реальных, не синтетических данных).
+- [ ] Включить CatBoost-ранкер в прод (`RANKER_ENABLED=True`) только после прохождения гейта на всех временных срезах (mean NDCG@10 gain >= 0.02) на достаточном числе экспертных меток; при малых данных — warm-start/LLM-метки только в train.
 - [ ] При росте пула до десятков тысяч событий — HNSW top-K с `LIMIT`/`ef_search` и SQL-фильтры/дедуп до ANN (сейчас полный скан ~7 мс на ~160 кандидатах).
 - [ ] Telegram-бот как альтернативный интерфейс (в планах).
 

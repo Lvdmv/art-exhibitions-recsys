@@ -484,6 +484,7 @@ def format_explanation(meta: dict) -> str:
         )
     else:
         lines.append("Теги: нет")
+    lines.append(f"Ранкер: {meta.get('model_version') or 'baseline'}")
     return "\n".join(lines)
 
 
@@ -622,23 +623,39 @@ def _ranking_meta(target, event_id: int) -> dict:
     return dict(meta) if isinstance(meta, dict) else {}
 
 
-async def _resolve_ranking_meta(target, event_id: int) -> dict:
-    """Метрики показа: из памяти, а если бот перезапускался — пересчёт."""
-    meta = _ranking_meta(target, event_id)
-    if meta:
-        return meta
+def _default_model_version() -> str:
+    """Текущая версия ранкера для meta, если explain пустой/без версии."""
     try:
-        meta = await asyncio.to_thread(
-            explain_event, _user_id_of(target), int(event_id)
+        from src.ranking import predictor
+
+        return predictor.get_active_model_version()
+    except Exception:
+        return "baseline"
+
+
+async def _resolve_ranking_meta(target, event_id: int) -> dict:
+    """Метрики показа: из памяти, а если бот перезапускался — пересчёт.
+    model_version гарантированно присутствует в meta для всех действий
+    (view/click/like/skip) и в explain."""
+    meta = _ranking_meta(target, event_id)
+    if not meta:
+        try:
+            meta = await asyncio.to_thread(
+                explain_event, _user_id_of(target), int(event_id)
+            )
+        except Exception as e:
+            print(
+                f"vk_bot: не удалось пересчитать объяснение "
+                f"event={event_id}: {e}",
+                flush=True,
+            )
+            meta = {}
+    meta = dict(meta) if isinstance(meta, dict) else {}
+    if not meta.get("model_version"):
+        meta["model_version"] = await asyncio.to_thread(
+            _default_model_version
         )
-    except Exception as e:
-        print(
-            f"vk_bot: не удалось пересчитать объяснение "
-            f"event={event_id}: {e}",
-            flush=True,
-        )
-        return {}
-    return dict(meta) if meta else {}
+    return meta
 
 
 async def _send_next(target, fresh: bool = False) -> None:
