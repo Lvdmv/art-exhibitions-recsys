@@ -391,24 +391,58 @@ async def _prefetch_next(peer_id: int, expected_index: int) -> None:
         )
 
 
+def _is_unlabeled_event(event_id: int) -> bool:
+    """True, если событие ещё не размечено экспертом (expert_status IS NULL).
+
+    Очередь кэшируется в user_state, поэтому событие из кэша могло получить
+    экспертную метку уже после загрузки очереди (другой peer, CLI, повторное
+    «🚀 Начать» после 👍/👎). Перед показом перепроверяем статус в БД.
+    """
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT expert_status FROM events WHERE id = :id"),
+                {"id": int(event_id)},
+            ).mappings().first()
+    except Exception as e:
+        print(
+            f"vk_recs_bot: не удалось проверить статус event={event_id} ({e}); "
+            f"показываю карточку из кэша",
+            flush=True,
+        )
+        return True
+    return row is not None and row["expert_status"] is None
+
+
 async def send_current_event(peer_id: int) -> None:
     """Отправляет текущую выставку. Идемпотентно в рамках state['lock']."""
     state = _get_state(peer_id)
     async with state["lock"]:
-        # если очередь пуста или индекс вышел за пределы — догружаем
-        if state["index"] >= len(state["queue"]):
-            state["queue"] = []
-            state["index"] = 0
-            if not await _load_more(peer_id):
-                await bot.api.messages.send(
-                    peer_id=peer_id,
-                    message="Карточки для разметки закончились. "
-                    "Напиши /start, чтобы продолжить.",
-                    random_id=_rand_id(),
-                )
-                return
-
-        event = state["queue"][state["index"]]
+        # Ищем следующую карточку, ещё не размеченную экспертом: если очередь
+        # кэшированная и событие уже помечено, пропускаем его.
+        while True:
+            # если очередь пуста или индекс вышел за пределы — догружаем
+            if state["index"] >= len(state["queue"]):
+                state["queue"] = []
+                state["index"] = 0
+                if not await _load_more(peer_id):
+                    await bot.api.messages.send(
+                        peer_id=peer_id,
+                        message="Карточки для разметки закончились. "
+                        "Напиши /start, чтобы продолжить.",
+                        random_id=_rand_id(),
+                    )
+                    return
+            candidate = state["queue"][state["index"]]
+            if await asyncio.to_thread(_is_unlabeled_event, candidate["id"]):
+                event = candidate
+                break
+            print(
+                f"vk_recs_bot: пропуск уже размеченного event={candidate['id']} "
+                f"(expert_status IS NOT NULL) peer={peer_id}",
+                flush=True,
+            )
+            state["index"] += 1
         event_id = event["id"]
         next_idx = state["index"] + 1
         state["next_event_id"] = (
