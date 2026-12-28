@@ -33,12 +33,15 @@ from src.ranking.retrieval import (
     retrieve_collaborative_candidates,
 )
 from src.ranking.serving import (
+    EXCLUDED_FEED_EVENT_TYPES,
+    NON_EXHIBITION_EVENT_TYPES,
     _aliases_of,
     _duplicate_priority,
     _is_dated_vk_post,
     _is_llm_garbage,
     _quoted_titles,
     _source_group_key,
+    classify_event_type,
     gallery_name,
     normalize_title,
 )
@@ -532,10 +535,12 @@ def _build_explanation(
         except (TypeError, ValueError):
             ranker_score = None
 
+    event_type = event.get("event_type") or classify_event_type(event)
     result = {
         "mode": mode,
         "score": score,
         "similarity": similarity_val,
+        "event_type": event_type,
         "city": city_value or None,
         "city_match": city_match,
         "days_left": days_left,
@@ -552,18 +557,66 @@ def _build_explanation(
     return result
 
 
-def _load_interacted_event_ids(user_id: int) -> set[int]:
+def _load_interacted_event_ids(user_id: int, actions=None) -> set[int]:
+    """event_id, с которыми у пользователя есть действия.
+
+    actions=None — все действия (view/click/like/skip/...); иначе только
+    перечисленные (например, ("like", "skip") для «Обновить», чтобы
+    вернуть просмотренные/открытые ранее выставки).
+    """
+    params = {"user_id": int(user_id)}
+    sql = (
+        "SELECT event_id FROM user_interactions "
+        "WHERE user_id = :user_id"
+    )
+    action_list = tuple(actions or ())
+    if action_list:
+        placeholders = []
+        for idx, action in enumerate(action_list):
+            key = f"action_{idx}"
+            params[key] = action
+            placeholders.append(f":{key}")
+        sql += f" AND action IN ({', '.join(placeholders)})"
     with engine.connect() as conn:
         return {
             int(row[0])
-            for row in conn.execute(
-                text(
-                    "SELECT event_id FROM user_interactions "
-                    "WHERE user_id = :user_id"
-                ),
-                {"user_id": int(user_id)},
-            )
+            for row in conn.execute(text(sql), params)
         }
+
+
+def _annotate_and_filter_event_types(events):
+    """Проставляет event_type и убирает из ленты open call/ярмарки/акции."""
+    result = []
+    for event in events:
+        event_type = classify_event_type(event)
+        event["event_type"] = event_type
+        if event_type in EXCLUDED_FEED_EVENT_TYPES:
+            continue
+        result.append(event)
+    return result
+
+
+def _demote_non_exhibition(events: list[dict]) -> list[dict]:
+    """Стабильно опускает не-выставочные события в конец выдачи."""
+    regular = [
+        event
+        for event in events
+        if event.get("event_type") not in NON_EXHIBITION_EVENT_TYPES
+    ]
+    demoted = [
+        event
+        for event in events
+        if event.get("event_type") in NON_EXHIBITION_EVENT_TYPES
+    ]
+    return regular + demoted
+
+
+def _event_type_rank(event) -> int:
+    return (
+        1
+        if event.get("event_type") in NON_EXHIBITION_EVENT_TYPES
+        else 0
+    )
 
 
 def _fetch_candidates(
@@ -643,6 +696,9 @@ def _fetch_candidates(
         for event in events
         if not _is_llm_garbage(event) and _is_dated_vk_post(event)
     ]
+    # Тип события: open call/ярмарки/акции убираем из ленты, остальные
+    # не-выставочные (лекции, фестивали, мастер-классы...) понижаем.
+    events = _annotate_and_filter_event_types(events)
     # Те же ступени дедупликации, что и в serving.get_actual_events(),
     # плюс fuzzy-схлопывание одной выставки одного художника в галерее.
     # Дедуп идёт по всему пулу: если показан/открыт один дубль, вся его
@@ -654,6 +710,7 @@ def _fetch_candidates(
     if mode == "content_based":
         events.sort(
             key=lambda event: (
+                _event_type_rank(event),
                 0 if event.get("similarity") is not None else 1,
                 -(
                     float(event["similarity"])
@@ -668,6 +725,7 @@ def _fetch_candidates(
     else:
         events.sort(
             key=lambda event: (
+                _event_type_rank(event),
                 -int(event.get("expert_likes") or 0),
                 0 if event.get("start_date") is not None else 1,
                 event.get("start_date") or datetime.max,
@@ -797,8 +855,12 @@ def _merge_collaborative_candidates(
             ]
         extra = []
         for row in rows:
-            if _is_llm_garbage(row) or _is_dated_vk_post(row):
+            if _is_llm_garbage(row) or not _is_dated_vk_post(row):
                 continue
+            event_type = classify_event_type(row)
+            if event_type in EXCLUDED_FEED_EVENT_TYPES:
+                continue
+            row["event_type"] = event_type
             row["collaborative_score"] = scores_by_id.get(int(row["id"]), 0.0)
             row["source_collab"] = "collaborative"
             extra.append(row)
@@ -824,8 +886,17 @@ def get_feed(
     limit: int = 5,
     exclude_ids=(),
     city: str = DEFAULT_CITY,
+    include_seen: bool = False,
 ) -> dict:
-    """Персональная подборка: {"mode": ..., "events": [...]}."""
+    """Персональная подборка: {"mode": ..., "events": [...]}.
+
+    include_seen=False — обычная выдача («➡️ Далее»): исключаются все
+    события, с которыми у пользователя были любые действия, плюс
+    exclude_ids (сессионные показанные).
+    include_seen=True — «🔄 Обновить»: ранее просмотренные/открытые
+    (view/click) события возвращаются в пул, исключаются только
+    размеченные like/skip (и переданные exclude_ids).
+    """
     has_positive, text_profile, image_profile, profile_tags = (
         _load_positive_profile(user_id)
     )
@@ -835,7 +906,12 @@ def get_feed(
         text_profile = None
         image_profile = None
 
-    exclude = _load_interacted_event_ids(user_id)
+    if include_seen:
+        exclude = _load_interacted_event_ids(
+            user_id, actions=("like", "skip")
+        )
+    else:
+        exclude = _load_interacted_event_ids(user_id)
     exclude.update(int(i) for i in exclude_ids)
 
     mode, events = _fetch_candidates(
@@ -853,6 +929,7 @@ def get_feed(
         profile_tags=profile_tags,
         city=city,
     )
+    events = _demote_non_exhibition(events)
     top_events = events[: max(int(limit), 0)]
     for event in top_events:
         event["explain"] = _build_explanation(

@@ -205,6 +205,7 @@ def _get_state(peer_id: int) -> dict:
             "lock": asyncio.Lock(),
             # event_id -> объяснение/метрики показа (для логов и «Почему?»)
             "event_meta": {},
+            "last_event_id": None,
             "last_refresh_at": None,
         }
         user_state[peer_id] = state
@@ -216,11 +217,14 @@ def _reset_feed_state(state: dict) -> None:
 
     Сбрасываются очередь, показанные id, exclude_ids и кэш метрик показа:
     следующая карточка строится заново с топ-1 по актуальному профилю.
+    Ранее просмотренные/открытые события (view/click) при этом возвращаются
+    в пул; исключаются только размеченные like/skip (см. include_seen).
     """
     state["shown"] = set()
     state["queue"] = []
     state["exclude_ids"] = set()
     state["event_meta"] = {}
+    state["last_event_id"] = None
 
 
 # --- Загрузка афиши в VK ---
@@ -511,18 +515,23 @@ def format_explanation(meta: dict) -> str:
     else:
         lines.append("Теги: нет")
     lines.append(f"Ранкер: {meta.get('model_version') or 'baseline'}")
+    event_type = meta.get("event_type")
+    if event_type:
+        lines.append(f"Тип события: {event_type}")
     return "\n".join(lines)
 
 
 def _card_keyboard(event_id: int) -> str:
-    # В inline-клавиатуре VK допустимы только callback/open_link-кнопки.
+    # В inline-клавиатуре VK допустимы только callback/open_link-кнопки
+    # и 4 встроенных цвета: PRIMARY (синий), POSITIVE (зелёный),
+    # NEGATIVE (красный), SECONDARY (серый).
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
         Callback(
             "🔗 Анонс",
             payload={"action": "click", "event_id": event_id},
         ),
-        color=KeyboardButtonColor.PRIMARY,
+        color=KeyboardButtonColor.SECONDARY,
     )
     keyboard.add(
         Callback(
@@ -541,26 +550,11 @@ def _card_keyboard(event_id: int) -> str:
     keyboard.row()
     keyboard.add(
         Callback(
-            "⭐ В избранное",
+            "⭐",
             payload={"action": "favorite", "event_id": event_id},
         ),
-        color=KeyboardButtonColor.POSITIVE,
-    )
-    keyboard.add(
-        Callback(
-            "⭐ Избранное",
-            payload={"action": "favorites"},
-        ),
         color=KeyboardButtonColor.SECONDARY,
     )
-    keyboard.add(
-        Callback(
-            "🔍 Почему",
-            payload={"action": "why", "event_id": event_id},
-        ),
-        color=KeyboardButtonColor.SECONDARY,
-    )
-    keyboard.row()
     keyboard.add(
         Callback("➡️ Далее", payload={"action": "next"}),
         color=KeyboardButtonColor.PRIMARY,
@@ -576,7 +570,7 @@ def _refresh_keyboard() -> str:
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
         Callback("🔄 Обновить", payload={"action": "refresh"}),
-        color=KeyboardButtonColor.SECONDARY,
+        color=KeyboardButtonColor.PRIMARY,
     )
     keyboard.add(
         Callback("⭐ Избранное", payload={"action": "favorites"}),
@@ -805,9 +799,10 @@ async def _resolve_ranking_meta(target, event_id: int) -> dict:
 async def _send_next(target, fresh: bool = False) -> None:
     """Отправляет ровно одну следующую карточку (с афишей, если есть).
 
-    Вызывается только по явному действию пользователя: «Следующая»
-    (fresh=False, продолжает сессионную очередь) или «Обновить»
-    (fresh=True, сбрасывает очередь и пересчитывает выдачу).
+    Вызывается только по явному действию пользователя: «➡️ Далее»
+    (fresh=False, продолжает сессионную очередь без повторов) или
+    «🔄 Обновить» (fresh=True, сбрасывает очередь и пересчитывает выдачу
+    с нуля, возвращая ранее просмотренные view/click, но не like/skip).
     """
     peer_id = _peer_id_of(target)
     user_id = _user_id_of(target)
@@ -819,7 +814,8 @@ async def _send_next(target, fresh: bool = False) -> None:
             state["last_refresh_at"] = datetime.now()
             print(
                 f"vk_bot: обновление выдачи peer={peer_id} — очередь, "
-                f"shown и exclude_ids сброшены, полный пересчёт get_feed",
+                f"shown и exclude_ids сброшены, полный пересчёт get_feed "
+                f"(include_seen=True, исключаются только like/skip)",
                 flush=True,
             )
 
@@ -829,6 +825,7 @@ async def _send_next(target, fresh: bool = False) -> None:
             user_id,
             limit=1,
             exclude_ids=set(state["shown"]) | set(state["exclude_ids"]),
+            include_seen=fresh,
         )
         feed_dt = time.perf_counter() - t_feed
         events = result["events"]
@@ -853,6 +850,7 @@ async def _send_next(target, fresh: bool = False) -> None:
 
         event = events[0]
         state["shown"].add(event["id"])
+        state["last_event_id"] = event["id"]
         ranking_meta = dict(event.get("explain") or {})
         state["event_meta"][event["id"]] = ranking_meta
         text_content = format_card(event)
@@ -1015,7 +1013,7 @@ async def _build_favorites_view(
     if total <= 0:
         return (
             "⭐ В избранном пока ничего нет\n"
-            "Нажмите «⭐ В избранное» в карточке выставки.",
+            "Нажмите ⭐ в карточке выставки.",
             _favorites_empty_keyboard(),
         )
     offset = max(0, int(offset))
@@ -1030,7 +1028,7 @@ async def _build_favorites_view(
     if not items:
         return (
             "⭐ В избранном пока ничего нет\n"
-            "Нажмите «⭐ В избранное» в карточке выставки.",
+            "Нажмите ⭐ в карточке выставки.",
             _favorites_empty_keyboard(),
         )
     text_content = format_favorites_page(items, offset, total)
@@ -1328,13 +1326,31 @@ async def message_event_handler(event: MessageEvent):
     await _ack_event(event)
 
 
-@bot.on.message(text=["Следующая", "Показать ещё", "Показать еще"])
+@bot.on.message(text=["Следующая", "➡️ Далее", "Далее"])
 async def next_text_handler(message: Message):
     if _is_duplicate(message):
         return
     if _is_duplicate_action(message, "next", {}):
         return
     await _send_next(message, fresh=False)
+
+
+@bot.on.message(text=["Почему", "почему", "🔍 Почему", "/why", "/Why"])
+async def why_text_handler(message: Message):
+    if _is_duplicate(message):
+        return
+    if _is_duplicate_action(message, "why", {}):
+        return
+    peer_id = _peer_id_of(message)
+    state = _get_state(peer_id)
+    event_id = state.get("last_event_id")
+    if not event_id:
+        await _send_to(
+            peer_id,
+            "Сначала откройте подборку: /start",
+        )
+        return
+    await _send_why(message, {"event_id": int(event_id)})
 
 
 @bot.on.message(
@@ -1366,7 +1382,13 @@ async def favorites_clear_command(message: Message):
 
 
 @bot.on.message(
-    text=["/favorites", "/Favorites", "/избранное", "/Избранное"]
+    text=[
+        "/favorites",
+        "/Favorites",
+        "/избранное",
+        "/Избранное",
+        "Избранное",
+    ]
 )
 async def favorites_command(message: Message):
     if _is_duplicate(message):

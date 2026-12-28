@@ -55,6 +55,131 @@ _ALIAS_STOPWORDS = {
     "афиша",
 }
 
+# Тип события: выставочные/нейтральные остаются в топе, не-выставочные
+# либо исключаются из ленты (open call, ярмарки, акции), либо понижаются
+# в конец (фестивали, лекции, мастер-классы, концерты, спектакли, экскурсии).
+EXHIBITION_EVENT_TYPE = "выставка"
+OTHER_EVENT_TYPE = "другое"
+
+_EVENT_TYPE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
+    (
+        "open_call",
+        re.compile(
+            r"open[\s-]?call|опен[\s-]?колл|"
+            r"при[её]м\s+заявок|последний\s+день\s+при[её]ма\s+заявок|"
+            r"набор\s+(?:участников|художников|авторов|учеников)|"
+            r"заявк[аи]\s+на\s+участие|отбор(?:а)?\s+на\s+грант|"
+            r"грант\s+на\s+обучение|конкурсн(?:ый|ого)\s+отбор",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ярмарка",
+        re.compile(
+            r"ярмарк|базар|garage\s*sail|garage\s*sale|распродаж|"
+            r"\bмаркет\b|киоск",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "акция",
+        re.compile(
+            r"\bакция\b|скидк|пушкинск(?:ой|ая|ую)\s+карт",
+            re.IGNORECASE,
+        ),
+    ),
+    ("фестиваль", re.compile(r"фестивал", re.IGNORECASE)),
+    (
+        "лекция",
+        re.compile(
+            r"\bлекци|\bлектор\b|круглый\s+стол|"
+            r"паблик[\s-]?ток|дискусси|презентация\s+альбома",
+            re.IGNORECASE,
+        ),
+    ),
+    ("мастер-класс", re.compile(r"мастер[\s-]?класс", re.IGNORECASE)),
+    (
+        "концерт",
+        re.compile(
+            r"\bконцерт|выступлен|музыкальн(?:ая|ый)\s+программ",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "спектакль",
+        re.compile(
+            r"спектакл|перформанс|хореографическ",
+            re.IGNORECASE,
+        ),
+    ),
+    ("экскурсия", re.compile(r"экскурси", re.IGNORECASE)),
+)
+
+_HARD_NON_EXHIBITION_TYPES = frozenset({"open_call", "ярмарка", "акция"})
+_SOFT_NON_EXHIBITION_TYPES = frozenset(
+    {
+        "фестиваль",
+        "лекция",
+        "мастер-класс",
+        "концерт",
+        "спектакль",
+        "экскурсия",
+    }
+)
+NON_EXHIBITION_EVENT_TYPES = (
+    _HARD_NON_EXHIBITION_TYPES | _SOFT_NON_EXHIBITION_TYPES
+)
+# Не показываем в ленте вообще (это не выставки даже косвенно).
+EXCLUDED_FEED_EVENT_TYPES = _HARD_NON_EXHIBITION_TYPES
+
+_EXHIBITION_RE = re.compile(
+    r"выставк|экспозиц|вернисаж|экспонир",
+    re.IGNORECASE,
+)
+
+
+def classify_event_type(event) -> str:
+    """Определяет тип события по заголовку и summary.
+
+    Приоритет: явные open call / ярмарка / акция (в заголовке или summary)
+    всегда побеждают; затем не-выставочный тип из заголовка (если в
+    заголовке нет слова «выставка/экспозиция»); затем явная выставка в
+    заголовке/summary (перекрывает упоминания лекций/спектаклей в
+    описании); затем не-выставочный тип из summary; иначе «другое».
+    raw_text намеренно не используется: в постах о выставках часто
+    упоминаются лекции, ярмарки и фестивали вскользь.
+    """
+    title = str(event.get("title") or "")
+    summary = str(event.get("summary") or "")
+    combined = f"{title}\n{summary}"
+
+    for event_type, pattern in _EVENT_TYPE_PATTERNS:
+        if (
+            event_type in _HARD_NON_EXHIBITION_TYPES
+            and pattern.search(combined)
+        ):
+            return event_type
+
+    if not _EXHIBITION_RE.search(title):
+        for event_type, pattern in _EVENT_TYPE_PATTERNS:
+            if (
+                event_type in _SOFT_NON_EXHIBITION_TYPES
+                and pattern.search(title)
+            ):
+                return event_type
+
+    if _EXHIBITION_RE.search(combined):
+        return EXHIBITION_EVENT_TYPE
+
+    for event_type, pattern in _EVENT_TYPE_PATTERNS:
+        if (
+            event_type in _SOFT_NON_EXHIBITION_TYPES
+            and pattern.search(summary)
+        ):
+            return event_type
+
+    return OTHER_EVENT_TYPE
+
 
 def normalize_title(title: Optional[str]) -> str:
     """Нормализация заголовка для схлопывания дублей-перепостов."""
