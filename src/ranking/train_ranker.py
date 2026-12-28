@@ -88,6 +88,49 @@ def _ndcg_at_k(y_true, order, k: int = 10) -> float:
     return dcg / idcg if idcg > 0 else 0.0
 
 
+def _auc_from_order(y_true, order) -> float:
+    """ROC AUC по порядку ранжирования (без sklearn; ties по порядку)."""
+    y = np.asarray(y_true, dtype=int)
+    order = np.asarray(order, dtype=int)
+    n = y.size
+    pos = int(y.sum())
+    neg = n - pos
+    if pos == 0 or neg == 0:
+        return 0.5
+    # Позиции положительных в порядке выдачи (0 = лучший).
+    pos_positions = [i for i, idx in enumerate(order) if y[idx] == 1]
+    wins = 0.0
+    for rank, p in enumerate(pos_positions):
+        positives_after = len(pos_positions) - rank - 1
+        negatives_after = (n - 1 - p) - positives_after
+        wins += negatives_after
+    return float(wins / (pos * neg))
+
+
+def _ranking_metrics(y_true, order, k: int = 10) -> dict:
+    """Precision@k, Recall@k, MRR (первый релевантный) и AUC."""
+    y = np.asarray(y_true, dtype=int)
+    order = np.asarray(order, dtype=int)
+    ranked = y[order]
+    n = ranked.size
+    rel_total = int(y.sum())
+    top = ranked[: min(k, n)]
+    hits = int(top.sum())
+    precision = float(hits / top.size) if top.size else 0.0
+    recall = float(hits / rel_total) if rel_total else 0.0
+    mrr = 0.0
+    for pos, val in enumerate(ranked):
+        if val == 1:
+            mrr = 1.0 / float(pos + 1)
+            break
+    return {
+        "precision10": precision,
+        "recall10": recall,
+        "mrr": mrr,
+        "auc": _auc_from_order(y, order),
+    }
+
+
 def _test_orders(test_df: pd.DataFrame):
     """Порядки (индексы строк test_df) для двух baseline-выдач."""
     records = test_df.to_dict("records")
@@ -132,6 +175,20 @@ def _test_orders(test_df: pd.DataFrame):
 
 
 def _metrics_summary(per_split: dict) -> dict:
+    rankers = (
+        "catboost",
+        "baseline_similarity",
+        "baseline_rank",
+        "baseline_retrieval",
+    )
+    extra = []
+    for ranker in rankers:
+        extra.extend([
+            f"{ranker}_precision10",
+            f"{ranker}_recall10",
+            f"{ranker}_mrr",
+            f"{ranker}_auc",
+        ])
     metric_names = [
         "catboost_ndcg10",
         "baseline_similarity_ndcg10",
@@ -141,6 +198,7 @@ def _metrics_summary(per_split: dict) -> dict:
         "delta_vs_rank",
         "delta_vs_retrieval",
         "delta_vs_best_baseline",
+        *extra,
     ]
     summary = {}
     for name in metric_names:
@@ -220,6 +278,14 @@ def evaluate_temporal_splits(
             "delta_vs_retrieval": catboost_ndcg - retrieval_ndcg,
             "delta_vs_best_baseline": catboost_ndcg - best_baseline,
         }
+        for prefix, order in (
+            ("catboost", order_cat),
+            ("baseline_similarity", sim_order),
+            ("baseline_rank", rank_order),
+            ("baseline_retrieval", retrieval_order),
+        ):
+            for metric_name, value in _ranking_metrics(y_test, order).items():
+                metrics[f"{prefix}_{metric_name}"] = value
         per_split[name] = metrics
         split_meta[name] = {
             **meta,
@@ -232,6 +298,26 @@ def evaluate_temporal_splits(
             f"baseline_sim={sim_ndcg:.4f} | baseline_rank={rank_ndcg:.4f} | "
             f"baseline_retrieval={retrieval_ndcg:.4f} | "
             f"delta_best={catboost_ndcg - best_baseline:+.4f}"
+        )
+        print(
+            f"[{name}] P@10/R@10/MRR/AUC: "
+            f"CatBoost="
+            f"{metrics['catboost_precision10']:.3f}/"
+            f"{metrics['catboost_recall10']:.3f}/"
+            f"{metrics['catboost_mrr']:.3f}/"
+            f"{metrics['catboost_auc']:.3f} | "
+            f"sim={metrics['baseline_similarity_precision10']:.3f}/"
+            f"{metrics['baseline_similarity_recall10']:.3f}/"
+            f"{metrics['baseline_similarity_mrr']:.3f}/"
+            f"{metrics['baseline_similarity_auc']:.3f} | "
+            f"rank={metrics['baseline_rank_precision10']:.3f}/"
+            f"{metrics['baseline_rank_recall10']:.3f}/"
+            f"{metrics['baseline_rank_mrr']:.3f}/"
+            f"{metrics['baseline_rank_auc']:.3f} | "
+            f"retrieval={metrics['baseline_retrieval_precision10']:.3f}/"
+            f"{metrics['baseline_retrieval_recall10']:.3f}/"
+            f"{metrics['baseline_retrieval_mrr']:.3f}/"
+            f"{metrics['baseline_retrieval_auc']:.3f}"
         )
 
     summary = _metrics_summary(per_split)
@@ -363,6 +449,19 @@ def _run(
         print("Нет данных для обучения финальной модели.")
         return 1
     final_model = _train_model(train_df)
+    feature_importance = {
+        str(name): float(value)
+        for name, value in zip(
+            FEATURES, final_model.get_feature_importance()
+        )
+    }
+    print(
+        "Feature importance (финальная модель): "
+        + ", ".join(
+            f"{name}={value:.3f}"
+            for name, value in feature_importance.items()
+        )
+    )
 
     registry = model_registry.load_registry()
     if requested_version:
@@ -386,6 +485,7 @@ def _run(
         "git_commit": _git_commit(),
         "artifact": str(model_file),
         "features": list(FEATURES),
+        "feature_importance": feature_importance,
         "catboost_params": dict(CATBOOST_PARAMS),
         "expert_count": expert_count,
         "include_llm_labels": bool(include_llm_labels),
