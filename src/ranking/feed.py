@@ -23,7 +23,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from src.database.db import engine
 from galleries_config import VK_GROUP_CITIES
 from config import (
+    EXPERT_LIKE_WEIGHT,
     FEED_VIEW_COOLDOWN_DAYS,
+    MY_CLICK_WEIGHT,
+    MY_LIKE_WEIGHT,
+    MY_SKIP_WEIGHT,
     SYNTHETIC_SOURCE,
     SYNTHETIC_USER_ID_MAX,
     SYNTHETIC_USER_ID_MIN,
@@ -137,12 +141,31 @@ ACTUAL_POOL_SQL = (
     " >= NOW() - INTERVAL '12 months')"
 )
 
-# Веса сигналов для content-based профиля: like — явный интерес,
-# click — слабее. Click по карточке без афиши и с коротким/пустым
-# описанием считаем шумным и не учитываем.
-LIKE_WEIGHT = 4.0
-CLICK_WEIGHT = 1.0
+# Сигналы content-based профиля similarity. Веса берутся из config
+# (EXPERT_LIKE_WEIGHT / MY_LIKE_WEIGHT / MY_SKIP_WEIGHT / MY_CLICK_WEIGHT);
+# my_skip входит со знаком минус. Click по карточке без афиши и с
+# коротким/пустым описанием считаем шумным и не учитываем.
+PROFILE_SIGNAL_EXPERT_LIKE = "expert_like"
+PROFILE_SIGNAL_MY_LIKE = "my_like"
+PROFILE_SIGNAL_MY_SKIP = "my_skip"
+PROFILE_SIGNAL_MY_CLICK = "my_click"
+PROFILE_SIGNAL_ORDER = (
+    PROFILE_SIGNAL_EXPERT_LIKE,
+    PROFILE_SIGNAL_MY_LIKE,
+    PROFILE_SIGNAL_MY_SKIP,
+    PROFILE_SIGNAL_MY_CLICK,
+)
 CLICK_MIN_SUMMARY_LEN = 80
+
+
+def _profile_weights() -> dict[str, float]:
+    """Веса сигналов профиля similarity (my_skip — со знаком минус)."""
+    return {
+        PROFILE_SIGNAL_EXPERT_LIKE: float(EXPERT_LIKE_WEIGHT),
+        PROFILE_SIGNAL_MY_LIKE: float(MY_LIKE_WEIGHT),
+        PROFILE_SIGNAL_MY_SKIP: -float(MY_SKIP_WEIGHT),
+        PROFILE_SIGNAL_MY_CLICK: float(MY_CLICK_WEIGHT),
+    }
 
 
 _WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё-]*")
@@ -374,9 +397,9 @@ def _as_vector(value):
     return value
 
 
-def _click_weight(row) -> float:
-    """Вес click: шумный клик по «пустой» карточке (без картинки и
-    короткого описания) не учитываем, обычный click весит меньше like."""
+def _is_meaningful_click(row) -> bool:
+    """Click по «пустой» карточке (без картинки и короткого описания)
+    считаем шумным и в профиль не включаем."""
     meta = row.get("meta")
     if isinstance(meta, str):
         import json
@@ -403,9 +426,7 @@ def _click_weight(row) -> float:
 
     # Карточка была содержательной, если была афиша или достаточно
     # длинное описание; иначе click мог быть просто «что это?».
-    if has_image or summary_len >= CLICK_MIN_SUMMARY_LEN:
-        return CLICK_WEIGHT
-    return 0.0
+    return bool(has_image or summary_len >= CLICK_MIN_SUMMARY_LEN)
 
 
 _GENRE_TAGS = {
@@ -447,81 +468,140 @@ def _is_synthetic_user(user_id) -> bool:
 
 
 def _load_positive_profile(user_id: int):
-    """Взвешенные средние text/image-векторы по click/like пользователя.
+    """Взвешенный профиль similarity: экспертные like + действия пользователя.
 
-    like весит LIKE_WEIGHT, click — CLICK_WEIGHT; шумные click по пустым
-    карточкам отбрасываются. В профиль реального пользователя попадают
-    только не-синтетические действия из PROFILE_SOURCE (vk_bot); для
-    синтетического user_id — его действия из SYNTHETIC_SOURCE
-    (is_synthetic=TRUE), чтобы не смешивать с реальными.
-    Возвращает (has_positive, text_profile, image_profile, profile_tags).
+    Формула (отдельно для text embedding и CLIP image_embedding):
+        profile = EXPERT_LIKE_WEIGHT * mean(expert_likes)
+                + MY_LIKE_WEIGHT * mean(my_likes)
+                - MY_SKIP_WEIGHT * mean(my_skips)
+                + MY_CLICK_WEIGHT * mean(my_clicks)
+
+    Экспертные like — user_id=EXPERT_USER_ID, action='like',
+    source='vk_recs_bot', is_synthetic=FALSE. Личные like/skip/click —
+    действия user_id из PROFILE_SOURCE (vk_bot) для реальных пользователей
+    и из SYNTHETIC_SOURCE (is_synthetic=TRUE) для синтетических. Веса
+    применяются к средним каждого сигнала; view в профиль не входит,
+    шумные click отбрасываются, события expert_status='rejected'
+    исключаются из всех сигналов.
+    Возвращает (has_profile, text_profile, image_profile, profile_tags,
+    profile_weights, profile_counts).
     """
     synthetic = _is_synthetic_user(user_id)
     profile_source = SYNTHETIC_SOURCE if synthetic else PROFILE_SOURCE
+    weights = _profile_weights()
+    counts = {signal: 0 for signal in PROFILE_SIGNAL_ORDER}
+    text_sums = {signal: None for signal in PROFILE_SIGNAL_ORDER}
+    text_counts = {signal: 0 for signal in PROFILE_SIGNAL_ORDER}
+    image_sums = {signal: None for signal in PROFILE_SIGNAL_ORDER}
+    image_counts = {signal: 0 for signal in PROFILE_SIGNAL_ORDER}
+    tag_weights: dict[str, float] = {}
+
     with engine.connect() as conn:
         rows = conn.execute(
             text("""
-                SELECT ui.action, ui.meta,
+                SELECT ui.user_id, ui.action, ui.source AS action_source,
+                       ui.meta,
                        e.embedding AS text_vec,
                        e.image_embedding AS image_vec,
                        e.image_url, e.summary, e.category, e.llm_genre
                 FROM user_interactions ui
                 JOIN events e ON e.id = ui.event_id
-                WHERE ui.user_id = :user_id
-                  AND ui.action IN ('click', 'like')
-                  AND ui.source = :profile_source
-                  AND ui.is_synthetic = :is_synthetic
+                WHERE (e.expert_status IS NULL
+                       OR e.expert_status <> 'rejected')
+                  AND (
+                      (ui.user_id = :expert_id
+                       AND ui.action = 'like'
+                       AND ui.source = 'vk_recs_bot'
+                       AND ui.is_synthetic = FALSE)
+                      OR
+                      (ui.user_id = :user_id
+                       AND ui.action IN ('like', 'click', 'skip')
+                       AND ui.source = :profile_source
+                       AND ui.is_synthetic = :is_synthetic)
+                  )
             """),
             {
                 "user_id": int(user_id),
+                "expert_id": int(EXPERT_USER_ID),
                 "profile_source": profile_source,
                 "is_synthetic": synthetic,
             },
         ).mappings().all()
 
-    text_acc = None
-    text_weight = 0.0
-    image_acc = None
-    image_weight = 0.0
-    tag_weights: dict[str, float] = {}
-    meaningful = 0
-
     for row in rows:
-        action = row["action"]
-        if action == "like":
-            weight = LIKE_WEIGHT
-        elif action == "click":
-            weight = _click_weight(row)
+        is_expert = (
+            int(row["user_id"]) == int(EXPERT_USER_ID)
+            and row["action"] == "like"
+            and row["action_source"] == "vk_recs_bot"
+        )
+        if is_expert:
+            signal = PROFILE_SIGNAL_EXPERT_LIKE
         else:
-            continue
-        if weight <= 0:
-            continue
-        meaningful += 1
+            action = row["action"]
+            if action == "like":
+                signal = PROFILE_SIGNAL_MY_LIKE
+            elif action == "skip":
+                signal = PROFILE_SIGNAL_MY_SKIP
+            elif action == "click":
+                if not _is_meaningful_click(row):
+                    continue
+                signal = PROFILE_SIGNAL_MY_CLICK
+            else:
+                continue
+
+        counts[signal] += 1
+        weight = weights[signal]
+        if weight > 0:
+            for tag in _event_tags(
+                row.get("category"), row.get("llm_genre")
+            ):
+                tag_weights[tag] = tag_weights.get(tag, 0.0) + weight
 
         text_vec = _as_vector(row["text_vec"])
         if text_vec is not None:
             arr = np.asarray(text_vec, dtype=float)
-            text_acc = arr * weight if text_acc is None else text_acc + arr * weight
-            text_weight += weight
+            if text_sums[signal] is None:
+                text_sums[signal] = arr
+            else:
+                text_sums[signal] = text_sums[signal] + arr
+            text_counts[signal] += 1
         image_vec = _as_vector(row["image_vec"])
         if image_vec is not None:
             arr = np.asarray(image_vec, dtype=float)
-            image_acc = arr * weight if image_acc is None else image_acc + arr * weight
-            image_weight += weight
-        for tag in _event_tags(row.get("category"), row.get("llm_genre")):
-            tag_weights[tag] = tag_weights.get(tag, 0.0) + weight
+            if image_sums[signal] is None:
+                image_sums[signal] = arr
+            else:
+                image_sums[signal] = image_sums[signal] + arr
+            image_counts[signal] += 1
 
-    text_profile = (
-        (text_acc / text_weight).tolist()
-        if text_acc is not None and text_weight > 0
-        else None
+    def _combine(sums, vec_counts):
+        profile = None
+        for signal in PROFILE_SIGNAL_ORDER:
+            n = vec_counts[signal]
+            if n <= 0 or sums[signal] is None:
+                continue
+            mean = sums[signal] / n
+            contribution = mean * weights[signal]
+            profile = (
+                contribution if profile is None else profile + contribution
+            )
+        if profile is None:
+            return None
+        if float(np.linalg.norm(profile)) <= 1e-12:
+            return None
+        return profile.tolist()
+
+    text_profile = _combine(text_sums, text_counts)
+    image_profile = _combine(image_sums, image_counts)
+    has_profile = text_profile is not None or image_profile is not None
+    return (
+        has_profile,
+        text_profile,
+        image_profile,
+        tag_weights,
+        weights,
+        counts,
     )
-    image_profile = (
-        (image_acc / image_weight).tolist()
-        if image_acc is not None and image_weight > 0
-        else None
-    )
-    return meaningful > 0, text_profile, image_profile, tag_weights
 
 
 def _load_user_action_states(user_id: int) -> dict[int, dict[str, float]]:
@@ -611,6 +691,8 @@ def _build_explanation(
     today: date | None = None,
     user_tags=None,
     feed_bucket: str | None = None,
+    profile_weights: dict[str, float] | None = None,
+    profile_counts: dict[str, int] | None = None,
 ) -> dict:
     """Числовые причины, почему событие попало в выдачу (для «🔍 Почему?»)."""
     today = today or date.today()
@@ -661,10 +743,17 @@ def _build_explanation(
             ranker_score = None
 
     event_type = event.get("event_type") or classify_event_type(event)
+    weights = dict(profile_weights or _profile_weights())
+    counts = {
+        signal: int((profile_counts or {}).get(signal, 0))
+        for signal in PROFILE_SIGNAL_ORDER
+    }
     result = {
         "mode": mode,
         "score": score,
         "similarity": similarity_val,
+        "profile_weights": weights,
+        "profile_counts": counts,
         "event_type": event_type,
         "city": city_value or None,
         "city_match": city_match,
@@ -1061,10 +1150,15 @@ def get_feed(
     exclude = set()
     exclude.update(int(i) for i in exclude_ids)
 
-    has_positive, text_profile, image_profile, profile_tags = (
-        _load_positive_profile(user_id)
-    )
-    if not has_positive or (
+    (
+        has_profile,
+        text_profile,
+        image_profile,
+        profile_tags,
+        profile_weights,
+        profile_counts,
+    ) = _load_positive_profile(user_id)
+    if not has_profile or (
         text_profile is None and image_profile is None
     ):
         text_profile = None
@@ -1136,6 +1230,8 @@ def get_feed(
             city,
             user_tags=user_tags,
             feed_bucket=event.get("feed_bucket"),
+            profile_weights=profile_weights,
+            profile_counts=profile_counts,
         )
     return {
         "mode": mode,
@@ -1150,10 +1246,15 @@ def explain_event(
     city: str = DEFAULT_CITY,
 ) -> dict | None:
     """Причины показа события для «🔍 Почему?» (пересчёт без состояния)."""
-    has_positive, text_profile, image_profile, profile_tags = (
-        _load_positive_profile(user_id)
-    )
-    if not has_positive or (
+    (
+        has_profile,
+        text_profile,
+        image_profile,
+        profile_tags,
+        profile_weights,
+        profile_counts,
+    ) = _load_positive_profile(user_id)
+    if not has_profile or (
         text_profile is None and image_profile is None
     ):
         text_profile = None
@@ -1209,6 +1310,8 @@ def explain_event(
         city,
         user_tags=user_tags,
         feed_bucket=feed_bucket,
+        profile_weights=profile_weights,
+        profile_counts=profile_counts,
     )
 
 

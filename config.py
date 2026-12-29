@@ -23,6 +23,18 @@ DISLIKE_WEIGHT = 0.3
 # Вес визуального сходства (CLIP) в гибридном профиле; текст — 1 - вес
 IMAGE_SIMILARITY_WEIGHT = 0.5
 
+# Веса сигналов профиля similarity в ленте vk_bot (src/ranking/feed.py):
+#   profile = 1.0*mean(экспертные like, vk_recs_bot)
+#           + 0.5*mean(мои like, vk_bot)
+#           - 0.4*mean(мои skip, vk_bot)
+#           + 0.25*mean(мои click, vk_bot)
+# Экспертные like — ведущий сигнал, личные like разбавляют, skip вычитается
+# (и события со skip исключаются из ленты), view в профиль не входит.
+EXPERT_LIKE_WEIGHT = 1.0
+MY_LIKE_WEIGHT = 0.5
+MY_SKIP_WEIGHT = 0.4
+MY_CLICK_WEIGHT = 0.25
+
 # Вес псевдо-меток LLM при обучении ранкера (warm-start, ниже экспертных;
 # события с expert_status используют только экспертную метку).
 LLM_LABEL_WEIGHT = 0.25
