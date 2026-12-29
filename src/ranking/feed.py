@@ -24,6 +24,7 @@ from src.database.db import engine
 from galleries_config import VK_GROUP_CITIES
 from config import (
     EXPERT_LIKE_WEIGHT,
+    EXPERT_SKIP_PENALTY,
     FEED_VIEW_COOLDOWN_DAYS,
     MY_CLICK_WEIGHT,
     MY_LIKE_WEIGHT,
@@ -748,10 +749,17 @@ def _build_explanation(
         signal: int((profile_counts or {}).get(signal, 0))
         for signal in PROFILE_SIGNAL_ORDER
     }
+    try:
+        expert_skip_penalty = float(
+            event.get("expert_skip_penalty") or 0.0
+        )
+    except (TypeError, ValueError):
+        expert_skip_penalty = 0.0
     result = {
         "mode": mode,
         "score": score,
         "similarity": similarity_val,
+        "expert_skip_penalty": round(expert_skip_penalty, 4),
         "profile_weights": weights,
         "profile_counts": counts,
         "event_type": event_type,
@@ -774,6 +782,50 @@ def _build_explanation(
     if ranker_score is not None:
         result["ranker_score"] = ranker_score
     return result
+
+
+def _load_expert_skipped_event_ids(
+    expert_id: int = EXPERT_USER_ID,
+) -> set[int]:
+    """event_id, которые эксперт пометил skip в vk_recs_bot.
+
+    Это мягкий негативный сигнал (не rejected): события остаются в ленте,
+    но получают штраф EXPERT_SKIP_PENALTY к similarity-рангу.
+    """
+    try:
+        with engine.connect() as conn:
+            return {
+                int(row[0])
+                for row in conn.execute(
+                    text("""
+                        SELECT DISTINCT event_id
+                        FROM user_interactions
+                        WHERE user_id = :expert_id
+                          AND action = 'skip'
+                          AND source = 'vk_recs_bot'
+                          AND is_synthetic = FALSE
+                    """),
+                    {"expert_id": int(expert_id)},
+                ).all()
+            }
+    except SQLAlchemyError as e:
+        print(f"feed: не удалось прочитать экспертные skip: {e}")
+        return set()
+
+
+def _annotate_expert_skip_penalty(events) -> None:
+    """Проставляет event['expert_skip_penalty'] по экспертным skip."""
+    skipped_ids = _load_expert_skipped_event_ids(EXPERT_USER_ID)
+    penalty = float(EXPERT_SKIP_PENALTY)
+    for event in events:
+        try:
+            event_id = int(event["id"])
+        except (KeyError, TypeError, ValueError):
+            event["expert_skip_penalty"] = 0.0
+            continue
+        event["expert_skip_penalty"] = (
+            penalty if event_id in skipped_ids else 0.0
+        )
 
 
 def _load_interacted_event_ids(user_id: int, actions=None) -> set[int]:
@@ -1142,6 +1194,8 @@ def get_feed(
         пуст — события возвращаются как fallback, чтобы лента не была «0»;
       * не-выставочные (лекция/концерт/фестиваль/...) и неопознанные
         fallback-«другое» понижаются ниже выставок;
+      * экспертный skip (313006830, vk_recs_bot) не исключается, а мягко
+        понижается на EXPERT_SKIP_PENALTY (0.25) к similarity-рангу;
       * open_call/ярмарка/акция исключаются (в т.ч. fallback при NULL).
 
     include_seen оставлен для совместимости сигнатуры; лента всегда
@@ -1172,6 +1226,7 @@ def get_feed(
         city=city,
     )
     events = _merge_collaborative_candidates(events, user_id, exclude, city)
+    _annotate_expert_skip_penalty(events)
     events = rank_candidates(
         events,
         mode,
@@ -1189,15 +1244,22 @@ def get_feed(
             match_event_tags(event, user_tags) if user_tags else []
         )
     # Стабильная сортировка: like внизу, внутри групп similarity — главная
-    # (порядок rank_candidates сохраняется), не-выставки понижены; interests
-    # работают как tie-break при равной similarity. skip отбрасывается ниже.
+    # (порядок rank_candidates сохраняется), не-выставки понижены; экспертный
+    # skip мягко понижает similarity на EXPERT_SKIP_PENALTY (не исключает и
+    # не отправляет навсегда вниз), интересы — tie-break; мой skip
+    # отбрасывается ниже.
     rank_index = {id(event): idx for idx, event in enumerate(events)}
 
     def _feed_sort_key(event):
         similarity = event.get("similarity")
-        relevance = (
-            -float(similarity) if similarity is not None else 0.0
-        )
+        try:
+            penalty = float(event.get("expert_skip_penalty") or 0.0)
+        except (TypeError, ValueError):
+            penalty = 0.0
+        if similarity is not None:
+            relevance = penalty - float(similarity)
+        else:
+            relevance = penalty
         return (
             _BUCKET_TIER.get(event.get("feed_bucket"), 0),
             _event_type_rank(event),
@@ -1298,6 +1360,7 @@ def explain_event(
     if row is None:
         return None
     event = dict(row)
+    _annotate_expert_skip_penalty([event])
     user_tags = get_user_tags(user_id)
     action_states = _load_user_action_states(user_id)
     feed_bucket = _classify_feed_bucket(
