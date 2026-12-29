@@ -4,8 +4,10 @@
     python -m src.image_dates --pool-only --limit 75
     python -m src.image_dates --pool-only --limit 75 --dry-run
 
-Обрабатываются только VK-посты актуального пула: обложки сайтов галерей
-часто являются просто изображением работы, а не афишей с текстом.
+По умолчанию обрабатываются только VK-посты актуального пула: обложки
+сайтов галерей часто являются просто изображением работы, а не афишей с
+текстом. Флаг --include-sites (или --ids + --include-sites) включает сайты
+галерей, если на обложке действительно афиша с датами.
 
 Vision сначала распознаёт весь текст (recognized_text), затем модель обязана
 вернуть title/author/dates_text как дословные подстроки этого текста.
@@ -48,19 +50,56 @@ MONTHS = {
     "декабря": 12,
 }
 
+# Сокращения/именительные формы с афиш: «25 дек», «1,2,3 янв», «май».
+MONTH_ALIASES = {
+    "янв": 1,
+    "январь": 1,
+    "фев": 2,
+    "февр": 2,
+    "февраль": 2,
+    "мар": 3,
+    "март": 3,
+    "апр": 4,
+    "апрель": 4,
+    "май": 5,
+    "июн": 6,
+    "июнь": 6,
+    "июл": 7,
+    "июль": 7,
+    "авг": 8,
+    "август": 8,
+    "сен": 9,
+    "сент": 9,
+    "сентябрь": 9,
+    "окт": 10,
+    "октябрь": 10,
+    "ноя": 11,
+    "нояб": 11,
+    "ноябрь": 11,
+    "дек": 12,
+    "декабрь": 12,
+}
+MONTH_LOOKUP = {**MONTHS, **MONTH_ALIASES}
+_MONTH_PATTERN = "|".join(
+    sorted(MONTH_LOOKUP, key=len, reverse=True)
+)
+_DAY_PATTERN = r"(?:0?[1-9]|[12]\d|3[01])"
+_NUM_MONTH_PATTERN = r"(?:0?[1-9]|1[0-2])"
+
 DATE_TOKEN_RE = re.compile(
-    r"(?P<day>\d{1,2})\s*"
-    r"(?:[./]\s*(?P<num_month>\d{1,2})(?:\s*[./]\s*(?P<num_year>\d{2,4}))?"
-    r"|(?P<name_month>"
-    + "|".join(MONTHS)
-    + r")(?:\s+(?P<name_year>\d{4}))?)",
+    rf"(?P<day>{_DAY_PATTERN})\s*"
+    rf"(?:[./]\s*(?P<num_month>{_NUM_MONTH_PATTERN})(?!\d)"
+    r"(?:\s*[./]\s*(?P<num_year>\d{2,4}))?"
+    r"|(?P<name_month>" + _MONTH_PATTERN + r")(?![a-zа-яё])"
+    r"(?:\s+(?P<name_year>\d{4}))?)",
     re.IGNORECASE,
 )
 ISO_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})")
 ISO_IN_TEXT_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
 DAY_RANGE_MONTH_RE = re.compile(
-    r"(?P<start_day>\d{1,2})\s*[-–—]\s*(?P<end_day>\d{1,2})\s+"
-    r"(?P<month>" + "|".join(MONTHS) + r")"
+    rf"(?P<start_day>{_DAY_PATTERN})\s*[-–—]\s*"
+    rf"(?P<end_day>{_DAY_PATTERN})\s+"
+    r"(?P<month>" + _MONTH_PATTERN + r")"
     r"(?:\s+(?P<year>\d{4}))?",
     re.IGNORECASE,
 )
@@ -168,7 +207,11 @@ def _infer_year(
 def _parse_token(match: re.Match, published: date, is_end: bool, start_date=None):
     day = int(match.group("day"))
     month_name = match.group("name_month")
-    month = MONTHS[month_name.lower()] if month_name else int(match.group("num_month"))
+    month = (
+        MONTH_LOOKUP[month_name.lower()]
+        if month_name
+        else int(match.group("num_month"))
+    )
     year_text = match.group("name_year") or match.group("num_year")
     if year_text:
         year = int(year_text)
@@ -213,12 +256,19 @@ def _normalize_dates_text(text_value: str) -> str:
 def _date_in_text(value: date, text_value: str) -> bool:
     """Проверяет, что день и месяц даты действительно есть в распознанном тексте."""
     text_lower = _normalize_dates_text(text_value).lower()
-    month_name = next(
-        name for name, number in MONTHS.items() if number == value.month
+    month_names = sorted(
+        {
+            name
+            for name, number in MONTH_LOOKUP.items()
+            if number == value.month
+        },
+        key=len,
+        reverse=True,
     )
+    month_alt = "|".join(month_names)
     patterns = [
         rf"\b0?{value.day}\s*[./]\s*0?{value.month}\b",
-        rf"\b0?{value.day}\s+{month_name}\b",
+        rf"\b0?{value.day}\s*(?:{month_alt})\b",
     ]
     return any(re.search(pattern, text_lower) for pattern in patterns)
 
@@ -233,7 +283,7 @@ def _parse_dates_text(text_value: str, published: date):
     # «10–20 октября 2026»: месяц указан один раз на весь диапазон.
     range_match = DAY_RANGE_MONTH_RE.search(normalized)
     if range_match:
-        month = MONTHS[range_match.group("month").lower()]
+        month = MONTH_LOOKUP[range_match.group("month").lower()]
         day_start = int(range_match.group("start_day"))
         day_end = int(range_match.group("end_day"))
         year_text = range_match.group("year")
@@ -253,16 +303,39 @@ def _parse_dates_text(text_value: str, published: date):
 
     first = _parse_token(matches[0], published, is_end=False)
     if len(matches) >= 2:
-        second = _parse_token(
-            matches[1], published, is_end=True, start_date=first
-        )
-        return first, second
+        # Берём первую и последнюю валидные даты: на афишах бывают списки
+        # «25 дек ... 26,27 дек ... 1,2,3 янв» — диапазон от первой до
+        # последней, год конца выводится от даты начала.
+        first = None
+        first_index = None
+        for index, match in enumerate(matches):
+            candidate = _parse_token(match, published, is_end=False)
+            if candidate is not None:
+                first = candidate
+                first_index = index
+                break
+        if first is None:
+            return None, None
+        for match in reversed(matches[first_index + 1 :]):
+            candidate = _parse_token(
+                match, published, is_end=True, start_date=first
+            )
+            if candidate is not None and candidate >= first:
+                return first, candidate
+        prefix = normalized[: matches[first_index].start()].lower()
+        if "до" in prefix or "по" in prefix:
+            return None, first
+        if "с" in prefix:
+            return first, None
+        return None, None
 
+    if first is None:
+        return None, None
     prefix = normalized[: matches[0].start()].lower()
     if "до" in prefix or "по" in prefix:
         return None, _parse_token(matches[0], published, is_end=True)
     if "с" in prefix:
-        return _parse_token(matches[0], published, is_end=False), None
+        return first, None
     return None, None
 
 
@@ -478,14 +551,17 @@ def _load_rows(
     pool_only: bool,
     retry_errors: bool,
     event_ids: list[int] | None = None,
+    include_sites: bool = False,
 ):
     where = [
         "image_url IS NOT NULL",
         "image_url <> ''",
-        # Только VK-посты: на сайтах галерей обложка часто является
-        # изображением работы, а не афишей с текстом.
-        "source = 'vk'",
     ]
+    if not include_sites:
+        # По умолчанию только VK-посты: на сайтах галерей обложка часто
+        # является изображением работы, а не афишей с текстом.
+        # --include-sites снимает это ограничение (например, --ids ...).
+        where.append("source = 'vk'")
     params = {}
     if retry_errors:
         where.append("image_dates_error IS NOT NULL")
@@ -737,12 +813,14 @@ def process(
     model_name: str = VISION_MODEL_NAME,
     min_confidence: float = IMAGE_DATES_MIN_CONFIDENCE,
     event_ids: list[int] | None = None,
+    include_sites: bool = False,
 ):
     rows = _load_rows(
         limit=limit,
         pool_only=pool_only,
         retry_errors=retry_errors,
         event_ids=event_ids,
+        include_sites=include_sites,
     )
     total = len(rows)
     print(f"Афиш для обработки: {total} (модель: {model_name})")
@@ -824,6 +902,11 @@ def main():
         default=None,
         help="Обработать конкретные id через запятую (например, 1,2,3)",
     )
+    parser.add_argument(
+        "--include-sites",
+        action="store_true",
+        help="Обрабатывать и сайты галерей (не только source='vk')",
+    )
     parser.add_argument("--model", default=VISION_MODEL_NAME)
     parser.add_argument(
         "--min-confidence",
@@ -849,6 +932,7 @@ def main():
             model_name=args.model,
             min_confidence=args.min_confidence,
             event_ids=event_ids,
+            include_sites=args.include_sites,
         )
     except KeyboardInterrupt:
         print("\nОстановлено пользователем.")

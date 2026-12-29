@@ -87,11 +87,32 @@ def build_image_hint(row):
 
 def build_update_params(row, extracted):
     """Готовит безопасные поля UPDATE, не затирая существующие данные."""
+    reference_date = row.get("published_at") or row.get("created_at")
     start_val = row.get("start_date")
     if start_val is None:
         start_val = row.get("image_start_date")
+    start_from_llm = False
     if start_val is None:
         start_val = parse_date(extracted.get("start_date"))
+        start_from_llm = start_val is not None
+    if (
+        start_from_llm
+        and start_val is not None
+        and not is_date_confirmed(
+            row.get("raw_text"),
+            start_val,
+            reference_date=reference_date,
+            image_date=row.get("image_start_date"),
+        )
+    ):
+        # LLM могла подставить дату из reference_date (даты публикации/
+        # импорта), если в тексте/на афише дат нет. Не сохраняем
+        # неподтверждённую текстом/афишей дату начала.
+        print(
+            f"  WARNING: ID {row.get('id')}: неподтверждённый start_date "
+            f"{start_val} от LLM сброшен в NULL"
+        )
+        start_val = None
     end_val = row.get("end_date")
     end_from_llm = False
     if end_val is None:
@@ -105,7 +126,7 @@ def build_update_params(row, extracted):
     if end_from_llm and end_val is not None and not is_date_confirmed(
         row.get("raw_text"),
         end_val,
-        reference_date=start_val or row.get("published_at"),
+        reference_date=start_val or reference_date,
         image_date=row.get("image_end_date"),
     ):
         # LLM указала дату окончания, которой нет в тексте поста (часто
@@ -269,7 +290,7 @@ def parse_date(date_str):
 def enrich_with_llm(limit: int | None = None):
     # Берем события, где не хватает summary/category и они ещё не отклонены.
     sql = """
-        SELECT id, source, title, raw_text, published_at,
+        SELECT id, source, title, raw_text, published_at, created_at,
                start_date, end_date,
                summary, category, address, city,
                image_title, image_author,
@@ -310,7 +331,9 @@ def enrich_with_llm(limit: int | None = None):
 
         # Отправляем в модель (отсчёт годов — от даты публикации поста)
         extracted = extract_with_llm(
-            raw_text_short, image_hint, reference_date=row["published_at"]
+            raw_text_short,
+            image_hint,
+            reference_date=row["published_at"] or row["created_at"],
         )
 
         # Ошибка вызова/парсинга JSON: не считаем мусором, повторим в следующий раз.

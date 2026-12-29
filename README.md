@@ -54,6 +54,7 @@ VK API / сайты галерей
 Retrieval (кандидаты):
   Актуальный пул: start_date >= сегодня ИЛИ
   COALESCE(end_date, start_date + 1 месяц) >= сегодня;
+  если start_date/end_date пусты, берутся проверенные image_start_date/image_end_date;
   отсекаются события старше 12 месяцев (COALESCE(start_date, end_date) < сегодня - 12 мес.),
   битые даты (длительность > 2 лет) и expert_status='rejected'.
   Сходство с профилем считается по косинусу в pgvector:
@@ -159,8 +160,8 @@ python -m src.bot.vk_recs_bot
 1. `src.parsers.universal_gallery_parser` — сайты галерей (включая detail-страницы и фильтр прошедших дат, если задано в `galleries_config.py`).
 2. `src.parsers.vk` — посты VK-сообществ.
 3. `src.filter_events` — удаление мусорных записей. **Удаляет строки**: перед каждым DELETE логирует количество затрагиваемых строк; `python -m src.filter_events --dry-run` только показывает счётчики без изменений.
-4. `src.image_dates --pool-only` — vision-модель читает афиши VK-постов актуального пула.
-5. `src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"` — обогащение Qwen 2.5.
+4. `src.image_dates --pool-only` — vision-модель читает афиши VK-постов актуального пула (сайты галерей — только с `--include-sites`, например `--ids ... --include-sites`; поддерживаются сокращения месяцев «25 дек / 1,2,3 янв» и списки дат).
+5. `src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"` — обогащение Qwen 2.5; даты начала и окончания от LLM сохраняются только при подтверждении текстом/афишей (`is_date_confirmed`), reference date = `published_at` или `created_at`; в актуальном пуле при пустых `start_date`/`end_date` используются `image_start_date`/`image_end_date`.
 6. `src.generate_embeddings` — текстовые эмбеддинги (384).
 7. `src.generate_image_embeddings` — CLIP-эмбеддинги афиш (512).
 

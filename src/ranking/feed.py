@@ -130,14 +130,18 @@ def _event_city_value(event) -> str | None:
 # Актуальный пул для выдачи: событие ещё не закончилось (end_date >= сегодня,
 # сравниваем с CURRENT_DATE, чтобы события, заканчивающиеся сегодня, оставались
 # до конца дня) либо дата окончания неизвестна и оно началось не раньше чем
-# 7 дней назад. Реально прошедшие события (end_date < сегодня) не показываем
-# даже при недавнем start_date. Старые события (старше 12 месяцев) не
-# показываем даже при end_date в будущем — это обычно ошибка парсинга/LLM.
+# 7 дней назад. Если start_date/end_date не заполнены, берём проверенные даты
+# с афиши (image_start_date/image_end_date). Реально прошедшие события
+# (end_date < сегодня) не показываем даже при недавнем start_date. Старые
+# события (старше 12 месяцев) не показываем даже при end_date в будущем —
+# это обычно ошибка парсинга/LLM.
 ACTUAL_POOL_SQL = (
-    "((e.end_date >= CURRENT_DATE"
-    " OR (e.end_date IS NULL"
-    " AND e.start_date >= NOW() - INTERVAL '7 days'))"
-    " AND COALESCE(e.start_date, e.end_date)"
+    "((COALESCE(e.end_date, e.image_end_date) >= CURRENT_DATE"
+    " OR (COALESCE(e.end_date, e.image_end_date) IS NULL"
+    " AND COALESCE(e.start_date, e.image_start_date)"
+    " >= NOW() - INTERVAL '7 days'))"
+    " AND COALESCE(e.start_date, e.image_start_date,"
+    " e.end_date, e.image_end_date)"
     " >= NOW() - INTERVAL '12 months')"
 )
 
@@ -956,8 +960,10 @@ def _fetch_candidates(
           AND (e.expert_status IS NULL OR e.expert_status <> 'rejected')
           AND {ACTUAL_POOL_SQL}
           AND (
-              e.end_date IS NULL
-              OR e.end_date <= e.start_date + INTERVAL '2 years'
+              COALESCE(e.end_date, e.image_end_date) IS NULL
+              OR COALESCE(e.end_date, e.image_end_date)
+                  <= COALESCE(e.start_date, e.image_start_date)
+                     + INTERVAL '2 years'
           )
           AND (
               {_EFFECTIVE_CITY_SQL} = :city
@@ -1130,8 +1136,10 @@ def _merge_collaborative_candidates(
               AND (e.expert_status IS NULL OR e.expert_status <> 'rejected')
               AND {ACTUAL_POOL_SQL}
               AND (
-                  e.end_date IS NULL
-                  OR e.end_date <= e.start_date + INTERVAL '2 years'
+                  COALESCE(e.end_date, e.image_end_date) IS NULL
+                  OR COALESCE(e.end_date, e.image_end_date)
+                      <= COALESCE(e.start_date, e.image_start_date)
+                         + INTERVAL '2 years'
               )
               AND (
                   {_EFFECTIVE_CITY_SQL} = :city
