@@ -36,6 +36,7 @@ from src.ranking.retrieval import (
 from src.ranking.serving import (
     EXCLUDED_FEED_EVENT_TYPES,
     NON_EXHIBITION_EVENT_TYPES,
+    OTHER_EVENT_TYPE,
     _aliases_of,
     _duplicate_priority,
     _is_dated_vk_post,
@@ -44,6 +45,7 @@ from src.ranking.serving import (
     _source_group_key,
     classify_event_type,
     gallery_name,
+    normalize_event_type,
     normalize_genre,
     normalize_title,
 )
@@ -61,8 +63,8 @@ PROFILE_SOURCE = "vk_bot"
 DEFAULT_CITY = "Санкт-Петербург"
 
 # Одна лента vk_bot по всему актуальному пулу:
-#   new   — неоценённое (без like/skip), без недавних view/click — выше;
-#   seen  — неоценённое, но недавно было view/click (cooldown-понижение);
+#   new   — неоценённое (без like/skip); сортируется по similarity, как и все;
+#   seen  — было view/click (не исключается и не поднимается над similarity);
 #   liked — like, не исключается, показывается внизу ленты;
 #   skipped — skip, исключается из ленты (fallback, только если пропущено
 #             всё и пул иначе был бы пуст).
@@ -72,9 +74,9 @@ FEED_BUCKET_LIKED = "liked"
 FEED_BUCKET_SKIPPED = "skipped"
 _BUCKET_TIER = {
     FEED_BUCKET_NEW: 0,
-    FEED_BUCKET_SEEN: 1,
-    FEED_BUCKET_LIKED: 2,
-    FEED_BUCKET_SKIPPED: 3,
+    FEED_BUCKET_SEEN: 0,
+    FEED_BUCKET_LIKED: 1,
+    FEED_BUCKET_SKIPPED: 2,
 }
 
 
@@ -569,8 +571,9 @@ def _classify_feed_bucket(
     """Класс события для единственной ленты (см. _BUCKET_TIER).
 
     Учитывается последнее из like/skip (если есть оба — побеждает более
-    свежее). view/click без like/skip понижают событие только на время
-    cooldown, потом оно снова считается неоценённым.
+    свежее). view/click без like/skip на время cooldown помечают событие
+    как seen (для explain/meta; из ленты не исключается и над similarity
+    не поднимается).
     """
     if not actions:
         return FEED_BUCKET_NEW
@@ -739,11 +742,21 @@ def _demote_non_exhibition(events: list[dict]) -> list[dict]:
 
 
 def _event_type_rank(event) -> int:
-    return (
-        1
-        if event.get("event_type") in NON_EXHIBITION_EVENT_TYPES
-        else 0
-    )
+    """0 — выставки/явные события, 1 — пониженные не-выставочные.
+
+    При llm_event_type IS NULL эвристика classify_event_type возвращает
+    «другое» для неопознанных постов (а не «выставка»); такие
+    неопознанные события тоже понижаются, чтобы не забивать топ.
+    """
+    event_type = event.get("event_type")
+    if event_type in NON_EXHIBITION_EVENT_TYPES:
+        return 1
+    if (
+        event_type == OTHER_EVENT_TYPE
+        and normalize_event_type(event.get("llm_event_type")) is None
+    ):
+        return 1
+    return 0
 
 
 def _fetch_candidates(
@@ -832,8 +845,8 @@ def _fetch_candidates(
     # Дедуп считаем по всему пулу без учёта exclude_set, а затем убираем
     # ровно исключённые id: иначе взаимодействие с одним дублем скрывало
     # бы всю группу и очередь «Далее» обрывалась бы раньше конца пула.
-    # exclude_set у ленты обычно пуст (действия применяются приоритетами
-    # ниже), используется для exclude_ids из сессии.
+    # exclude_set у ленты обычно пуст (действия применяются приоритетом
+    # like/понижением и фильтром skip), используется для exclude_ids.
     events = _dedupe_titles_excluding(events, set())
     events = _dedupe_referenced_posts_excluding(events, set())
     events = dedupe_same_artist(events, set())
@@ -1032,13 +1045,15 @@ def get_feed(
     до конца; «🔄 Обновить» пересчитывает ленту заново с топ-1).
 
     Порядок:
-      * неоценённые без недавних view/click — выше;
-      * неоценённые после view/click — ниже (cooldown FEED_VIEW_COOLDOWN_DAYS),
-        из ленты не исключаются;
+      * similarity (или ранжирование cold-start) — главный порядок;
+        новые не получают искусственный приоритет и не выше релевантных;
+      * view/click не исключаются и не поднимаются над similarity;
       * like — не исключается, показывается внизу ленты;
       * skip — исключён из ленты; если пропущено всё и пул иначе был бы
         пуст — события возвращаются как fallback, чтобы лента не была «0»;
-      * внутри групп — интересы user_tags, ранжирование и дата.
+      * не-выставочные (лекция/концерт/фестиваль/...) и неопознанные
+        fallback-«другое» понижаются ниже выставок;
+      * open_call/ярмарка/акция исключаются (в т.ч. fallback при NULL).
 
     include_seen оставлен для совместимости сигнатуры; лента всегда
     строится по всему пулу (действия не исключают, кроме skip).
@@ -1079,16 +1094,25 @@ def get_feed(
         event["interest_tags"] = (
             match_event_tags(event, user_tags) if user_tags else []
         )
-    # Стабильная сортировка: приоритет ленты (неоценённые → view/click →
-    # like внизу), внутри группы — выставки выше не-выставок, затем
-    # интересы; skip-события отбрасываются ниже.
-    events.sort(
-        key=lambda event: (
+    # Стабильная сортировка: like внизу, внутри групп similarity — главная
+    # (порядок rank_candidates сохраняется), не-выставки понижены; interests
+    # работают как tie-break при равной similarity. skip отбрасывается ниже.
+    rank_index = {id(event): idx for idx, event in enumerate(events)}
+
+    def _feed_sort_key(event):
+        similarity = event.get("similarity")
+        relevance = (
+            -float(similarity) if similarity is not None else 0.0
+        )
+        return (
             _BUCKET_TIER.get(event.get("feed_bucket"), 0),
             _event_type_rank(event),
+            relevance,
             -len(event.get("interest_tags") or []),
+            rank_index.get(id(event), 0),
         )
-    )
+
+    events.sort(key=_feed_sort_key)
     active_events = [
         event
         for event in events

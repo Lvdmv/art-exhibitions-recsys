@@ -51,8 +51,9 @@ COLLAB_ENABLED = False
 COLLAB_MIN_REAL_USERS = 3
 
 # Лента vk_bot (src/ranking/feed.py): одна лента по всему актуальному пулу.
-# skip исключается, like показывается внизу, view/click понижаются на
-# FEED_VIEW_COOLDOWN_DAYS дней. like не исключается никогда.
+# Главный порядок — similarity; skip исключается, like показывается внизу,
+# view/click не исключаются (FEED_VIEW_COOLDOWN_DAYS — метка «просмотрено»
+# в explain/meta). like не исключается никогда.
 FEED_VIEW_COOLDOWN_DAYS = 3
 
 # Пользователи-админы бота выдачи: видят служебную кнопку «?» (объяснение
