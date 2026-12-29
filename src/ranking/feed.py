@@ -50,7 +50,6 @@ from src.ranking.serving import (
     _source_group_key,
     classify_event_type,
     gallery_name,
-    normalize_event_type,
     normalize_genre,
     normalize_title,
 )
@@ -744,6 +743,7 @@ def _build_explanation(
             ranker_score = None
 
     event_type = event.get("event_type") or classify_event_type(event)
+    raw_llm_event_type = str(event.get("llm_event_type") or "").strip() or None
     weights = dict(profile_weights or _profile_weights())
     counts = {
         signal: int((profile_counts or {}).get(signal, 0))
@@ -763,6 +763,7 @@ def _build_explanation(
         "profile_weights": weights,
         "profile_counts": counts,
         "event_type": event_type,
+        "llm_event_type": raw_llm_event_type,
         "city": city_value or None,
         "city_match": city_match,
         "days_left": days_left,
@@ -883,18 +884,17 @@ def _demote_non_exhibition(events: list[dict]) -> list[dict]:
 
 
 def _event_type_rank(event) -> int:
-    """0 — выставки/явные события, 1 — пониженные не-выставочные.
+    """0 — выставки, 1 — пониженные не-выставочные и «другое».
 
-    При llm_event_type IS NULL эвристика classify_event_type возвращает
-    «другое» для неопознанных постов (а не «выставка»); такие
-    неопознанные события тоже понижаются, чтобы не забивать топ.
+    «Другое» понижается независимо от источника метки: явный
+    llm_event_type='другое' (например, анонсы/новости/сборные посты) и
+    fallback-«другое» при llm_event_type IS NULL. В топе остаются только
+    выставки; лекции, концерты, фестивали и прочее — ниже.
     """
     event_type = event.get("event_type")
-    if event_type in NON_EXHIBITION_EVENT_TYPES:
-        return 1
     if (
-        event_type == OTHER_EVENT_TYPE
-        and normalize_event_type(event.get("llm_event_type")) is None
+        event_type in NON_EXHIBITION_EVENT_TYPES
+        or event_type == OTHER_EVENT_TYPE
     ):
         return 1
     return 0
@@ -1192,8 +1192,9 @@ def get_feed(
       * like — не исключается, показывается внизу ленты;
       * skip — исключён из ленты; если пропущено всё и пул иначе был бы
         пуст — события возвращаются как fallback, чтобы лента не была «0»;
-      * не-выставочные (лекция/концерт/фестиваль/...) и неопознанные
-        fallback-«другое» понижаются ниже выставок;
+      * не-выставочные (лекция/концерт/фестиваль/...) и «другое»
+        (явная LLM-метка или fallback, включая анонсы/новости)
+        понижаются ниже выставок;
       * экспертный skip (313006830, vk_recs_bot) не исключается, а мягко
         понижается на EXPERT_SKIP_PENALTY (0.25) к similarity-рангу;
       * open_call/ярмарка/акция исключаются (в т.ч. fallback при NULL).
