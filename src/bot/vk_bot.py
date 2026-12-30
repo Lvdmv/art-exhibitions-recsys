@@ -23,6 +23,7 @@ import aiohttp
 import requests
 from dotenv import load_dotenv
 from vkbottle import (
+    VKAPIError,
     Callback,
     GroupEventType,
     Keyboard,
@@ -33,6 +34,7 @@ from vkbottle import (
 from vkbottle.bot import Bot, Message, MessageEvent
 
 from config import ADMIN_USER_IDS
+from src.bot.vk_anti_spam import VKAntiSpam
 from src.favorites import (
     FAVORITES_PAGE_SIZE,
     clear_favorites,
@@ -67,6 +69,7 @@ if not TOKEN:
     )
 
 bot = Bot(token=TOKEN)
+anti_spam = VKAntiSpam("vk_bot")
 
 SOURCE = "vk_bot"
 TITLE_MAX_LEN = 120
@@ -345,6 +348,9 @@ async def upload_photo(
             flush=True,
         )
         return attachment
+    except VKAPIError as e:
+        anti_spam.handle_error(e, f"photo upload peer={peer_id}")
+        return None
     except Exception as e:
         print(
             f"Ошибка выгрузки картинки в VK [{type(e).__name__}]: {e} "
@@ -764,9 +770,9 @@ async def _send_to(
     text_content: str,
     keyboard: str | None = None,
     attachment: str | None = None,
-) -> None:
+) -> bool:
+    """Единая отправка сообщений: лимит на peer_id и обработка VKAPIError."""
     kwargs = {
-        "peer_id": peer_id,
         "message": text_content,
         "random_id": _rand_id(),
     }
@@ -774,7 +780,7 @@ async def _send_to(
         kwargs["keyboard"] = keyboard
     if attachment:
         kwargs["attachment"] = attachment
-    await bot.api.messages.send(**kwargs)
+    return await anti_spam.send(bot.api, peer_id, **kwargs)
 
 
 async def _ack_event(event, snackbar: str | None = None) -> None:
@@ -785,6 +791,8 @@ async def _ack_event(event, snackbar: str | None = None) -> None:
             await event.show_snackbar(snackbar)
         else:
             await event.send_empty_answer()
+    except VKAPIError as e:
+        anti_spam.handle_error(e, "callback answer")
     except Exception as e:
         print(f"vk_bot: не удалось ответить на callback ({e})")
 
@@ -939,6 +947,7 @@ async def _send_next(target, fresh: bool = False) -> None:
             return
 
         event = queue.pop(0)
+        previous_event_id = state.get("last_event_id")
         state["shown"].add(event["id"])
         state["last_event_id"] = event["id"]
         ranking_meta = dict(event.get("explain") or {})
@@ -985,13 +994,26 @@ async def _send_next(target, fresh: bool = False) -> None:
             flush=True,
         )
         t_send = time.perf_counter()
-        await _send_to(
+        sent = await _send_to(
             peer_id,
             text_content,
             keyboard=_card_keyboard(event["id"], user_id),
             attachment=attachment,
         )
         send_dt = time.perf_counter() - t_send
+        if not sent:
+            # VK отклонил отправку (flood control/captcha/ошибка): не теряем
+            # карточку и не пишем фиктивный view — вернём её в начало очереди.
+            queue.insert(0, event)
+            state["shown"].discard(event["id"])
+            state["event_meta"].pop(event["id"], None)
+            state["last_event_id"] = previous_event_id
+            print(
+                f"vk_bot: карточка peer={peer_id} event={event['id']} "
+                f"не отправлена — возвращена в очередь (send={send_dt:.2f}s)",
+                flush=True,
+            )
+            return
         await asyncio.to_thread(
             _log_action, target, event["id"], "view", ranking_meta
         )
@@ -1146,6 +1168,13 @@ async def _send_favorites(
                 message=text_content, keyboard=keyboard
             )
             return
+        except VKAPIError as e:
+            anti_spam.handle_error(e, "edit favorites message")
+            print(
+                f"vk_bot: не удалось обновить сообщение избранного ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
         except Exception as e:
             print(
                 f"vk_bot: не удалось обновить сообщение избранного ({e}); "
@@ -1258,6 +1287,13 @@ async def _edit_tag_menu(
                 message=text_content, keyboard=keyboard
             )
             return
+        except VKAPIError as e:
+            anti_spam.handle_error(e, "edit tag menu")
+            print(
+                f"vk_bot: не удалось обновить меню интересов ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
         except Exception as e:
             print(
                 f"vk_bot: не удалось обновить меню интересов ({e}); "
@@ -1306,6 +1342,13 @@ async def _handle_tags_save(event) -> None:
                 message=text_content, keyboard=keyboard
             )
             return
+        except VKAPIError as e:
+            anti_spam.handle_error(e, "edit tags saved message")
+            print(
+                f"vk_bot: не удалось обновить меню интересов ({e}); "
+                f"отправляю новое",
+                flush=True,
+            )
         except Exception as e:
             print(
                 f"vk_bot: не удалось обновить меню интересов ({e}); "
@@ -1336,6 +1379,8 @@ async def _handle_tags_reset(event) -> None:
 async def start_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "start"):
+        return
     keyboard = Keyboard(one_time=False, inline=True)
     keyboard.add(
         Callback("🎨 Актуальные выставки", payload={"action": "show"}),
@@ -1360,17 +1405,17 @@ async def start_handler(message: Message):
         "⚙️ Интересы — выбрать теги\n"
         "🔍 Почему? — почему эта выставка; 🔄 Обновить — пересчитать ленту"
     )
-    await message.answer(
+    await _send_to(
+        message.peer_id,
         start_text,
         keyboard=keyboard.get_json(),
-        random_id=_rand_id(),
     )
-    await message.answer(
+    await _send_to(
+        message.peer_id,
         "Кнопки внизу: «Показать ещё» — следующая выставка, "
         "«⭐ Избранное» — список избранного, "
         "«⚙️ Интересы» — выбрать темы.",
         keyboard=_reply_keyboard(),
-        random_id=_rand_id(),
     )
 
 
@@ -1378,6 +1423,8 @@ async def start_handler(message: Message):
 @bot.on.message(payload_contains={"action": "show"})
 async def show_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "show"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "show", payload):
@@ -1391,6 +1438,8 @@ async def show_handler(message: Message):
 async def start_button_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "start_button"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "start", payload):
         return
@@ -1400,6 +1449,8 @@ async def start_button_handler(message: Message):
 @bot.on.message(payload_contains={"action": "feed"})
 async def feed_button_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "feed"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "feed", payload):
@@ -1411,6 +1462,8 @@ async def feed_button_handler(message: Message):
 async def refresh_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "refresh"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "refresh", payload):
         return
@@ -1420,6 +1473,8 @@ async def refresh_handler(message: Message):
 @bot.on.message(payload_contains={"action": "next"})
 async def next_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "next"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "next", payload):
@@ -1432,6 +1487,8 @@ async def next_handler(message: Message):
 async def more_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "more"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "more", payload):
         return
@@ -1441,6 +1498,8 @@ async def more_handler(message: Message):
 @bot.on.message(payload_contains={"action": "like"})
 async def like_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "like"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "like", payload):
@@ -1453,6 +1512,8 @@ async def like_handler(message: Message):
 async def skip_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "skip"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "skip", payload):
         return
@@ -1463,6 +1524,8 @@ async def skip_handler(message: Message):
 @bot.on.message(payload_contains={"action": "click"})
 async def click_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "click"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "click", payload):
@@ -1475,6 +1538,8 @@ async def click_handler(message: Message):
 async def read_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "read"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "read", payload):
         return
@@ -1484,6 +1549,8 @@ async def read_handler(message: Message):
 @bot.on.message(payload_contains={"action": "favorite"})
 async def favorite_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "favorite"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "favorite", payload):
@@ -1504,6 +1571,8 @@ async def favorite_handler(message: Message):
 async def favorite_remove_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "favorite_remove"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "favorite_remove", payload):
         return
@@ -1521,6 +1590,8 @@ async def favorite_remove_handler(message: Message):
 async def favorites_list_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "favorites"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "favorites", payload):
         return
@@ -1530,6 +1601,8 @@ async def favorites_list_handler(message: Message):
 @bot.on.message(payload_contains={"action": "favorites_more"})
 async def favorites_more_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "favorites_more"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "favorites_more", payload):
@@ -1543,6 +1616,8 @@ async def favorites_more_handler(message: Message):
 async def favorites_clear_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "favorites_clear"):
+        return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "favorites_clear", payload):
         return
@@ -1553,6 +1628,8 @@ async def favorites_clear_handler(message: Message):
 @bot.on.message(payload_contains={"action": "tags"})
 async def tags_button_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "tags"):
         return
     payload = _payload_of(message)
     if _is_duplicate_action(message, "tags", payload):
@@ -1566,6 +1643,8 @@ async def message_event_handler(event: MessageEvent):
     payload = _payload_of(event)
     action = payload.get("action")
     if action and _is_duplicate_action(event, action, payload):
+        return
+    if action and anti_spam.is_button_debounced(_peer_id_of(event), action):
         return
 
     if action == "like":
@@ -1674,6 +1753,8 @@ async def message_event_handler(event: MessageEvent):
 async def next_text_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "next"):
+        return
     if _is_duplicate_action(message, "next", {}):
         return
     await _send_next(message, fresh=False)
@@ -1682,6 +1763,8 @@ async def next_text_handler(message: Message):
 @bot.on.message(text=["Почему", "почему", "🔍 Почему", "/why", "/Why"])
 async def why_text_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "why"):
         return
     if _is_duplicate_action(message, "why", {}):
         return
@@ -1703,6 +1786,8 @@ async def why_text_handler(message: Message):
 async def refresh_text_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "refresh"):
+        return
     if _is_duplicate_action(message, "refresh", {}):
         return
     await _send_next(message, fresh=True)
@@ -1721,6 +1806,8 @@ async def refresh_text_handler(message: Message):
 async def favorites_clear_command(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "favorites_clear"):
+        return
     await asyncio.to_thread(clear_favorites, _user_id_of(message))
     await _send_favorites(message, offset=0)
 
@@ -1738,6 +1825,8 @@ async def favorites_clear_command(message: Message):
 async def favorites_command(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "favorites"):
+        return
     await _send_favorites(message, offset=0)
 
 
@@ -1753,6 +1842,8 @@ async def favorites_command(message: Message):
 async def tags_clear_command(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "tags_clear"):
+        return
     user_id = _user_id_of(message)
     await asyncio.to_thread(clear_user_tags, user_id)
     tag_menu_selection.pop(user_id, None)
@@ -1767,6 +1858,8 @@ async def tags_clear_command(message: Message):
 @bot.on.message(text=["⚙️ Интересы", "Интересы", "/tags", "/Tags"])
 async def tags_command(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "tags"):
         return
     await _send_tag_menu(message)
 

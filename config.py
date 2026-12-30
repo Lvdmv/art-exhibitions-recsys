@@ -77,4 +77,11 @@ FEED_VIEW_COOLDOWN_DAYS = 3
 # показа) в карточке. Текстовая команда /why доступна всем.
 ADMIN_USER_IDS = frozenset({1602713})
 
+# Антиспам VK API для ботов (src/bot/vk_anti_spam.py, vk_bot/vk_recs_bot):
+# debounce кнопок, минимальный интервал между сообщениями одному peer'у,
+# пауза после VKAPIError[9] Flood control. VKAPIError[14] Captcha — стоп.
+VK_BUTTON_DEBOUNCE = 1.5
+VK_MIN_MESSAGE_INTERVAL = 1.5
+VK_FLOOD_PAUSE_SECONDS = 30.0
+
 

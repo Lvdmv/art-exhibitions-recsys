@@ -16,6 +16,7 @@ import aiohttp
 from dotenv import load_dotenv
 from vkbottle.bot import Bot, Message, MessageEvent
 from vkbottle import (
+    VKAPIError,
     Callback,
     GroupEventType,
     Keyboard,
@@ -25,6 +26,7 @@ from vkbottle import (
 )
 from sqlalchemy import text
 
+from src.bot.vk_anti_spam import VKAntiSpam
 from src.database.db import engine
 from src.feedback import log_interaction
 from src.smart_ranker import (
@@ -41,6 +43,7 @@ if not TOKEN:
 
 bot = Bot(token=TOKEN)
 photo_uploader = PhotoMessageUploader(bot.api)
+anti_spam = VKAntiSpam("vk_recs_bot")
 
 # --- Состояние ---
 # peer_id -> {"queue": [...], "index": int, "lock": asyncio.Lock, "seen": set}
@@ -66,6 +69,22 @@ _EVENT_DEDUP_TTL = 600.0
 
 def _rand_id() -> int:
     return random.randint(1, 2**31 - 1)
+
+
+async def _send_message(
+    peer_id: int,
+    message: str,
+    *,
+    keyboard: str | None = None,
+    attachment: str | None = None,
+) -> bool:
+    """Единая отправка сообщений: лимит на peer_id и обработка VKAPIError."""
+    kwargs = {"message": message, "random_id": _rand_id()}
+    if keyboard:
+        kwargs["keyboard"] = keyboard
+    if attachment:
+        kwargs["attachment"] = attachment
+    return await anti_spam.send(bot.api, peer_id, **kwargs)
 
 
 # URL картинки -> готовый attachment ("photo-123_456"), чтобы не грузить дважды
@@ -197,6 +216,8 @@ async def _ack_event(event, snackbar: str | None = None) -> None:
             await event.show_snackbar(snackbar)
         else:
             await event.send_empty_answer()
+    except VKAPIError as e:
+        anti_spam.handle_error(e, "callback answer")
     except Exception as e:
         print(f"vk_recs_bot: не удалось ответить на callback ({e})")
 
@@ -277,6 +298,9 @@ async def upload_photo(
             flush=True,
         )
         return attachment
+    except VKAPIError as e:
+        anti_spam.handle_error(e, f"photo upload peer={peer_id}")
+        return None
     except Exception as e:
         print(
             f"Ошибка загрузки картинки [{type(e).__name__}]: {e} "
@@ -426,11 +450,10 @@ async def send_current_event(peer_id: int) -> None:
                 state["queue"] = []
                 state["index"] = 0
                 if not await _load_more(peer_id):
-                    await bot.api.messages.send(
-                        peer_id=peer_id,
-                        message="Карточки для разметки закончились. "
+                    await _send_message(
+                        peer_id,
+                        "Карточки для разметки закончились. "
                         "Напиши /start, чтобы продолжить.",
-                        random_id=_rand_id(),
                     )
                     return
             candidate = state["queue"][state["index"]]
@@ -508,28 +531,30 @@ async def send_current_event(peer_id: int) -> None:
                     )
                 photo_dt = time.perf_counter() - t_photo
 
-        kwargs = dict(
-            peer_id=peer_id,
-            message=text_content,
-            keyboard=keyboard.get_json(),
-            random_id=_rand_id(),
-        )
-        if attachment:
-            kwargs["attachment"] = attachment
         print(
             f"vk_recs_bot: карточка peer={peer_id} event={event_id} "
             f"photo={'да' if attachment else 'нет'} ({photo_status})",
             flush=True,
         )
         t_send = time.perf_counter()
-        await bot.api.messages.send(**kwargs)
+        sent = await _send_message(
+            peer_id,
+            text_content,
+            keyboard=keyboard.get_json(),
+            attachment=attachment,
+        )
         send_dt = time.perf_counter() - t_send
         print(
             f"vk_recs_bot: тайминги peer={peer_id} event={event_id} "
             f"progress={feed_dt:.2f}s photo={photo_dt:.2f}s({photo_status}) "
-            f"send={send_dt:.2f}s next_event_id={state.get('next_event_id')}",
+            f"send={send_dt:.2f}s sent={'да' if sent else 'нет'} "
+            f"next_event_id={state.get('next_event_id')}",
             flush=True,
         )
+        if not sent:
+            # VK отклонил отправку (flood control/captcha/ошибка):
+            # не запускаем фоновую загрузку следующей карточки.
+            return
         # Фоном готовим фото следующей карточки, пока пользователь смотрит текущую.
         prefetch_task = asyncio.create_task(
             _prefetch_next(peer_id, state["index"])
@@ -633,22 +658,26 @@ async def _advance_and_send(peer_id: int) -> bool:
 async def start_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "start"):
+        return
     keyboard = Keyboard(one_time=False, inline=False)
     keyboard.add(Text("🚀 Начать"), color=KeyboardButtonColor.PRIMARY)
     progress = await asyncio.to_thread(count_progress)
-    await message.answer(
+    await _send_message(
+        message.peer_id,
         "Привет! Это инструмент разметки выставок: ставь 👍 или 👎, "
         "а «➡️ Следующая» — если не хочешь оценивать.\n\n"
         f"Размечено {progress['labeled']}/{LABELING_TARGET}, "
         f"в актуальном пуле {progress['pool_labeled']}/{progress['pool_total']}.",
         keyboard=keyboard.get_json(),
-        random_id=_rand_id(),
     )
 
 
 @bot.on.message(text="🚀 Начать")
 async def start_button_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "start_button"):
         return
     state = _get_state(message.peer_id)
     async with state["lock"]:
@@ -665,12 +694,14 @@ async def start_button_handler(message: Message):
 async def like_button_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "like"):
+        return
     payload = _payload_of(message)
     event_id = payload.get("event_id")
     state = _get_state(message.peer_id)
 
     if event_id is None:
-        await message.answer("Не понял, что лайкнуть 🤔", random_id=_rand_id())
+        await _send_message(message.peer_id, "Не понял, что лайкнуть 🤔")
         return
 
     # Сверяем с текущей очередью
@@ -682,27 +713,29 @@ async def like_button_handler(message: Message):
         )
     if current is None or current["id"] != event_id:
         # уже оценено / устарело — не двигаем индекс и не дублируем
-        await message.answer("Это уже не актуально 🙂", random_id=_rand_id())
+        await _send_message(message.peer_id, "Это уже не актуально 🙂")
         return
 
     changed = await _mark_event(event_id, "liked", message.from_id)
     if not changed:
-        await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
+        await _send_message(message.peer_id, "Не нашёл такую выставку 🤔")
         return
 
-    await message.answer("❤️", random_id=_rand_id())
+    await _send_message(message.peer_id, "❤️")
 
 
 @bot.on.message(payload={"action": "skip"})
 async def skip_button_handler(message: Message):
     if _is_duplicate(message):
         return
+    if anti_spam.is_button_debounced(message.peer_id, "skip"):
+        return
     payload = _payload_of(message)
     event_id = payload.get("event_id")
     state = _get_state(message.peer_id)
 
     if event_id is None:
-        await message.answer("Не понял, что пропустить 🤔", random_id=_rand_id())
+        await _send_message(message.peer_id, "Не понял, что пропустить 🤔")
         return
 
     async with state["lock"]:
@@ -712,20 +745,22 @@ async def skip_button_handler(message: Message):
             else None
         )
     if current is None or current["id"] != event_id:
-        await message.answer("Это уже не актуально 🙂", random_id=_rand_id())
+        await _send_message(message.peer_id, "Это уже не актуально 🙂")
         return
 
     changed = await _mark_event(event_id, "skipped", message.from_id)
     if not changed:
-        await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
+        await _send_message(message.peer_id, "Не нашёл такую выставку 🤔")
         return
 
-    await message.answer("👎", random_id=_rand_id())
+    await _send_message(message.peer_id, "👎")
 
 
 @bot.on.message(payload={"action": "next"})
 async def next_button_handler(message: Message):
     if _is_duplicate(message):
+        return
+    if anti_spam.is_button_debounced(message.peer_id, "next"):
         return
     await _advance_and_send(message.peer_id)
 
@@ -740,6 +775,8 @@ async def message_event_handler(event: MessageEvent):
     action = payload.get("action")
     peer_id = int(getattr(event, "peer_id", 0) or 0)
     user_id = int(getattr(event, "user_id", 0) or 0)
+    if action and anti_spam.is_button_debounced(peer_id, action):
+        return
 
     if action in ("like", "skip"):
         event_id = _event_id_from_payload(payload)
@@ -780,6 +817,16 @@ async def fallback_text_handler(message: Message):
     if _is_duplicate(message):
         return
     text_lower = (message.text or "").lower()
+    if "следующая" in text_lower:
+        action_key = "next"
+    elif "лайк" in text_lower:
+        action_key = "like"
+    elif "скип" in text_lower:
+        action_key = "skip"
+    else:
+        action_key = "text"
+    if anti_spam.is_button_debounced(message.peer_id, action_key):
+        return
     state = _get_state(message.peer_id)
     async with state["lock"]:
         current = (
@@ -808,17 +855,17 @@ async def fallback_text_handler(message: Message):
     if "лайк" in text_lower:
         changed = await _mark_event(current["id"], "liked", message.from_id)
         if not changed:
-            await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
+            await _send_message(message.peer_id, "Не нашёл такую выставку 🤔")
             return
-        await message.answer("❤️", random_id=_rand_id())
+        await _send_message(message.peer_id, "❤️")
         return
 
     if "скип" in text_lower:
         changed = await _mark_event(current["id"], "skipped", message.from_id)
         if not changed:
-            await message.answer("Не нашёл такую выставку 🤔", random_id=_rand_id())
+            await _send_message(message.peer_id, "Не нашёл такую выставку 🤔")
             return
-        await message.answer("👎", random_id=_rand_id())
+        await _send_message(message.peer_id, "👎")
         return
 
     if "следующая" in text_lower:
