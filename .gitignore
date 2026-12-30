@@ -32,7 +32,8 @@ data/
 
 .vkbottle/
 
-# Airflow: логи прогонов генерируются локально
+# Логи (локальные)
+logs/
 airflow/logs/
 *.log
 
@@ -56,3 +57,7 @@ Thumbs.db
 
 # Версионные модели ранкера (генерируются train_ranker.py)
 models/
+*.pkl
+
+# Локальная конфигурация источников (шаблон — galleries_config.example.py)
+galleries_config.py

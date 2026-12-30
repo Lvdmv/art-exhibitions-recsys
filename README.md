@@ -129,6 +129,8 @@ AIRFLOW_HTTP_PORT=8080
 AIRFLOW_BIND=127.0.0.1
 ```
 
+Локальную конфигурацию источников `galleries_config.py` скопируйте из шаблона `galleries_config.example.py` и заполните локально (файл в `.gitignore`, в git не хранится).
+
 ### 3. База данных и модели
 
 ```bash

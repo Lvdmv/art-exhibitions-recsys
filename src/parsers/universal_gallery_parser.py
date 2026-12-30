@@ -243,6 +243,7 @@ def parse_gallery(gallery_config):
     stop_on_past = bool(gallery_config.get("stop_on_past"))
     infer_missing_years = bool(gallery_config.get("infer_missing_years"))
     address = gallery_config.get("address")
+    only_exhibitions = bool(gallery_config.get("only_exhibitions"))
     pagination_selector = gallery_config.get(
         "pagination_selector", "link[rel='next']"
     )
@@ -342,8 +343,8 @@ def parse_gallery(gallery_config):
                 if is_url_exists(source_id):
                     continue
 
-                # Фильтр для Gallery S: оставляем только выставки
-                if name == "gallery_7":
+                # Фильтр only_exhibitions: оставляем только выставки
+                if only_exhibitions:
                     if not (
                         "выставк" in title.lower() or title.startswith("«")
                     ):

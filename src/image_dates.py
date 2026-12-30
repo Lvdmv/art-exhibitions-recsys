@@ -433,7 +433,7 @@ def _is_organization(author: str) -> bool:
 
 
 def _author_has_org_context(author: str, recognized: str) -> bool:
-    """Автор стоит в названии организации/площадки (напр. «Gallery 35»)."""
+    """Автор стоит в названии организации/площадки (напр. «Мастерская N»)."""
     author_tokens = [t for t in _normalize_match(author).split() if len(t) >= 3]
     recognized_tokens = _normalize_match(recognized).split()
     if not author_tokens:
