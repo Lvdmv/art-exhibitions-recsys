@@ -172,6 +172,7 @@ def record_version(metadata: dict) -> dict:
         "decision": metadata.get("decision"),
         "passed_gate": bool((metadata.get("gate") or {}).get("passed")),
         "gate_reasons": (metadata.get("gate") or {}).get("reasons", []),
+        "algorithm": metadata.get("algorithm"),
         "expert_count": metadata.get("expert_count"),
         "include_llm_labels": metadata.get("include_llm_labels"),
         "llm_weight": metadata.get("llm_weight"),

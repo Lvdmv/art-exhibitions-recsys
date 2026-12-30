@@ -25,11 +25,11 @@ from datetime import date, datetime
 
 import numpy as np
 import pandas as pd
-from catboost import CatBoostClassifier
+from catboost import CatBoostClassifier, CatBoostRanker
 from sqlalchemy import text
 
 import config
-from config import LLM_LABEL_WEIGHT
+from config import LLM_LABEL_WEIGHT, LLM_MAX_ROWS_PER_EXPERT
 from src.database.db import engine
 from src.ranking import model_registry
 from src.ranking.build_dataset import (
@@ -49,6 +49,9 @@ CATBOOST_PARAMS = {
     "verbose": 0,
     "allow_writing_files": False,
 }
+V4_GRID_ALGOS = ("binary", "yetirank")
+V4_GRID_DEPTHS = (4, 5, 6)
+V4_GRID_L2 = (3, 5, 10)
 
 
 def _expert_labeled_count() -> int:
@@ -221,28 +224,93 @@ def _metrics_summary(per_split: dict) -> dict:
     return summary
 
 
-def _train_model(train_df: pd.DataFrame):
-    model = CatBoostClassifier(**CATBOOST_PARAMS)
+def _yetirank_training_frame(
+    train_df: pd.DataFrame, llm_weight: float
+) -> pd.DataFrame:
+    """YetiRank (pairwise) не поддерживает object weights.
+
+    Вместо игнорируемого sample_weight вес LLM=llm_weight аппроксимируется
+    детерминированным сабсэмплированием LLM-строк: оставляем
+    round(expert_train * llm_weight) LLM-строк из уже ограниченных 1:1.
+    """
+    if "label_source" not in train_df.columns:
+        return train_df
+    llm_mask = train_df["label_source"] == "llm"
+    if not llm_mask.any():
+        return train_df
+    if llm_weight <= 0:
+        return train_df.loc[~llm_mask].reset_index(drop=True)
+    expert_count = int((train_df["label_source"] == "expert").sum())
+    target_llm = int(round(expert_count * float(llm_weight)))
+    llm_df = train_df.loc[llm_mask]
+    if len(llm_df) <= target_llm:
+        return train_df
+    if target_llm <= 0:
+        chosen_df = llm_df.iloc[0:0]
+    else:
+        rng = np.random.default_rng(42)
+        idx = rng.choice(len(llm_df), size=target_llm, replace=False)
+        chosen_df = llm_df.iloc[sorted(int(i) for i in idx)]
+    non_llm = train_df.loc[~llm_mask]
+    return pd.concat([non_llm, chosen_df], ignore_index=True)
+
+
+def _train_model(
+    train_df: pd.DataFrame,
+    *,
+    algo: str = "binary",
+    depth: int = 3,
+    l2_leaf_reg: int = 3,
+    llm_weight: float = 0.0,
+):
+    params = dict(CATBOOST_PARAMS)
+    params["depth"] = int(depth)
+    params["l2_leaf_reg"] = int(l2_leaf_reg)
+    if algo == "yetirank":
+        df = _yetirank_training_frame(train_df, llm_weight)
+        model = CatBoostRanker(loss_function="YetiRank", **params)
+        model.fit(
+            df[FEATURES],
+            df["target"],
+            group_id=np.zeros(len(df), dtype=int),
+        )
+        return model, df
+    model = CatBoostClassifier(**params)
     model.fit(
         train_df[FEATURES],
         train_df["target"],
         sample_weight=train_df["sample_weight"].astype(float).to_numpy(),
     )
-    return model
+    return model, train_df
 
 
-def evaluate_temporal_splits(
+def _predict_scores(model, test_df: pd.DataFrame) -> np.ndarray:
+    if hasattr(model, "predict_proba"):
+        return np.asarray(model.predict_proba(test_df[FEATURES])[:, 1])
+    return np.asarray(model.predict(test_df[FEATURES]))
+
+
+def _feature_importance(model) -> dict:
+    try:
+        values = model.get_feature_importance(type="PredictionValuesChange")
+    except Exception:
+        values = model.get_feature_importance()
+    return {
+        str(name): float(value)
+        for name, value in zip(FEATURES, values)
+    }
+
+
+def _build_splits(
     *,
     include_llm_labels: bool,
     llm_weight: float,
     llm_cap_ratio: float,
     neg_sample_ratio: int = 5,
     pool_negatives: bool = False,
-) -> tuple[dict, dict]:
-    """Обучает модель на каждом срезе и считает NDCG@10 на экспертных test."""
+) -> list[dict]:
     cutoffs = temporal_cutoffs()
-    per_split = {}
-    split_meta = {}
+    splits = []
     for name, cutoff in cutoffs.items():
         train_df, test_df, meta = build_split(
             cutoff_time=cutoff,
@@ -257,8 +325,41 @@ def evaluate_temporal_splits(
         if len(test_df) == 0 or len(train_df) == 0:
             print(f"[{name}] пустой train/test — срез пропущен")
             continue
-        model = _train_model(train_df)
-        preds = model.predict_proba(test_df[FEATURES])[:, 1]
+        splits.append({
+            "name": name,
+            "cutoff": cutoff,
+            "train_df": train_df,
+            "test_df": test_df,
+            "meta": meta,
+        })
+    return splits
+
+
+def _evaluate_config(
+    splits: list[dict],
+    *,
+    algo: str,
+    depth: int,
+    l2_leaf_reg: int,
+    llm_weight: float,
+    verbose: bool = True,
+) -> tuple[dict, dict]:
+    per_split = {}
+    split_meta = {}
+    for sp in splits:
+        name = sp["name"]
+        cutoff = sp["cutoff"]
+        train_df = sp["train_df"]
+        test_df = sp["test_df"]
+        meta = sp["meta"]
+        model, used_df = _train_model(
+            train_df,
+            algo=algo,
+            depth=depth,
+            l2_leaf_reg=l2_leaf_reg,
+            llm_weight=llm_weight,
+        )
+        preds = _predict_scores(model, test_df)
         y_test = test_df["target"].to_numpy()
         order_cat = np.argsort(-np.asarray(preds), kind="stable")
         sim_order, rank_order, retrieval_order = _test_orders(test_df)
@@ -287,41 +388,53 @@ def evaluate_temporal_splits(
             for metric_name, value in _ranking_metrics(y_test, order).items():
                 metrics[f"{prefix}_{metric_name}"] = value
         per_split[name] = metrics
+        llm_used = (
+            int((used_df["label_source"] == "llm").sum())
+            if "label_source" in used_df.columns else 0
+        )
         split_meta[name] = {
             **meta,
             "cutoff_time": (
                 cutoff.isoformat() if hasattr(cutoff, "isoformat") else cutoff
             ),
+            "model_config": {
+                "algorithm": algo,
+                "depth": int(depth),
+                "l2_leaf_reg": int(l2_leaf_reg),
+            },
+            "train_rows_used": int(len(used_df)),
+            "llm_rows_used": llm_used,
         }
-        print(
-            f"[{name}] CatBoost={catboost_ndcg:.4f} | "
-            f"baseline_sim={sim_ndcg:.4f} | baseline_rank={rank_ndcg:.4f} | "
-            f"baseline_retrieval={retrieval_ndcg:.4f} | "
-            f"delta_best={catboost_ndcg - best_baseline:+.4f}"
-        )
-        print(
-            f"[{name}] P@10/R@10/MRR/AUC: "
-            f"CatBoost="
-            f"{metrics['catboost_precision10']:.3f}/"
-            f"{metrics['catboost_recall10']:.3f}/"
-            f"{metrics['catboost_mrr']:.3f}/"
-            f"{metrics['catboost_auc']:.3f} | "
-            f"sim={metrics['baseline_similarity_precision10']:.3f}/"
-            f"{metrics['baseline_similarity_recall10']:.3f}/"
-            f"{metrics['baseline_similarity_mrr']:.3f}/"
-            f"{metrics['baseline_similarity_auc']:.3f} | "
-            f"rank={metrics['baseline_rank_precision10']:.3f}/"
-            f"{metrics['baseline_rank_recall10']:.3f}/"
-            f"{metrics['baseline_rank_mrr']:.3f}/"
-            f"{metrics['baseline_rank_auc']:.3f} | "
-            f"retrieval={metrics['baseline_retrieval_precision10']:.3f}/"
-            f"{metrics['baseline_retrieval_recall10']:.3f}/"
-            f"{metrics['baseline_retrieval_mrr']:.3f}/"
-            f"{metrics['baseline_retrieval_auc']:.3f}"
-        )
+        if verbose:
+            print(
+                f"[{name}] CatBoost={catboost_ndcg:.4f} | "
+                f"baseline_sim={sim_ndcg:.4f} | baseline_rank={rank_ndcg:.4f} | "
+                f"baseline_retrieval={retrieval_ndcg:.4f} | "
+                f"delta_best={catboost_ndcg - best_baseline:+.4f}"
+            )
+            print(
+                f"[{name}] P@10/R@10/MRR/AUC: "
+                f"CatBoost="
+                f"{metrics['catboost_precision10']:.3f}/"
+                f"{metrics['catboost_recall10']:.3f}/"
+                f"{metrics['catboost_mrr']:.3f}/"
+                f"{metrics['catboost_auc']:.3f} | "
+                f"sim={metrics['baseline_similarity_precision10']:.3f}/"
+                f"{metrics['baseline_similarity_recall10']:.3f}/"
+                f"{metrics['baseline_similarity_mrr']:.3f}/"
+                f"{metrics['baseline_similarity_auc']:.3f} | "
+                f"rank={metrics['baseline_rank_precision10']:.3f}/"
+                f"{metrics['baseline_rank_recall10']:.3f}/"
+                f"{metrics['baseline_rank_mrr']:.3f}/"
+                f"{metrics['baseline_rank_auc']:.3f} | "
+                f"retrieval={metrics['baseline_retrieval_precision10']:.3f}/"
+                f"{metrics['baseline_retrieval_recall10']:.3f}/"
+                f"{metrics['baseline_retrieval_mrr']:.3f}/"
+                f"{metrics['baseline_retrieval_auc']:.3f}"
+            )
 
     summary = _metrics_summary(per_split)
-    if summary:
+    if verbose and summary:
         s = summary
         print(
             "Сводка по срезам: "
@@ -335,6 +448,113 @@ def evaluate_temporal_splits(
             f"min={s['delta_vs_best_baseline']['min']:+.4f}"
         )
     return per_split, {"summary": summary, "splits": split_meta}
+
+
+def evaluate_temporal_splits(
+    *,
+    include_llm_labels: bool,
+    llm_weight: float,
+    llm_cap_ratio: float,
+    neg_sample_ratio: int = 5,
+    pool_negatives: bool = False,
+    algo: str = "binary",
+    depth: int = 3,
+    l2_leaf_reg: int = 3,
+) -> tuple[dict, dict]:
+    """Обучает модель на каждом срезе и считает NDCG@10 на экспертных test."""
+    splits = _build_splits(
+        include_llm_labels=include_llm_labels,
+        llm_weight=llm_weight,
+        llm_cap_ratio=llm_cap_ratio,
+        neg_sample_ratio=neg_sample_ratio,
+        pool_negatives=pool_negatives,
+    )
+    return _evaluate_config(
+        splits,
+        algo=algo,
+        depth=depth,
+        l2_leaf_reg=l2_leaf_reg,
+        llm_weight=llm_weight,
+    )
+
+
+def _tune_grid(
+    splits: list[dict],
+    *,
+    llm_weight: float,
+) -> tuple[dict, dict, dict]:
+    """Перебор binary/YetiRank x depth 4-6 x l2_leaf_reg 3,5,10."""
+    results = []
+    best = None
+    for algo in V4_GRID_ALGOS:
+        for depth in V4_GRID_DEPTHS:
+            for l2_leaf_reg in V4_GRID_L2:
+                per_split, eval_info = _evaluate_config(
+                    splits,
+                    algo=algo,
+                    depth=depth,
+                    l2_leaf_reg=l2_leaf_reg,
+                    llm_weight=llm_weight,
+                    verbose=False,
+                )
+                summary = eval_info["summary"]
+                if not summary:
+                    continue
+                gate = _gate(per_split, summary)
+                mean_ndcg = summary["catboost_ndcg10"]["mean"]
+                mean_delta = summary["delta_vs_best_baseline"]["mean"]
+                min_delta = summary["delta_vs_best_baseline"]["min"]
+                rec = {
+                    "algorithm": algo,
+                    "depth": int(depth),
+                    "l2_leaf_reg": int(l2_leaf_reg),
+                    "catboost_ndcg10_mean": mean_ndcg,
+                    "catboost_ndcg10_min": summary["catboost_ndcg10"]["min"],
+                    "delta_vs_best_baseline_mean": mean_delta,
+                    "delta_vs_best_baseline_min": min_delta,
+                    "ndcg10_by_split": {
+                        name: m["catboost_ndcg10"]
+                        for name, m in per_split.items()
+                    },
+                    "gate_passed": gate["passed"],
+                    "gate_reasons": gate["reasons"],
+                }
+                results.append(rec)
+                print(
+                    f"  {algo:8} depth={depth} l2={l2_leaf_reg:2} | "
+                    f"mean_ndcg={mean_ndcg:.4f} min_ndcg={rec['catboost_ndcg10_min']:.4f} | "
+                    f"mean_delta={mean_delta:+.4f} min_delta={min_delta:+.4f} | "
+                    f"gate={'PASS' if gate['passed'] else 'FAIL'}"
+                )
+                key = (mean_ndcg, min_delta)
+                if best is None or key > best["key"]:
+                    best = {
+                        "key": key,
+                        "algorithm": algo,
+                        "depth": int(depth),
+                        "l2_leaf_reg": int(l2_leaf_reg),
+                        "per_split": per_split,
+                        "eval_info": eval_info,
+                    }
+    if best is None:
+        return {}, {}, {"grid": {}, "results": [], "selected": None}
+    tuning = {
+        "grid": {
+            "algorithms": list(V4_GRID_ALGOS),
+            "depths": list(V4_GRID_DEPTHS),
+            "l2_leaf_reg": list(V4_GRID_L2),
+            "selection_metric": "mean(catboost_ndcg10), tie-break min(delta_vs_best_baseline)",
+        },
+        "results": results,
+        "selected": {
+            "algorithm": best["algorithm"],
+            "depth": best["depth"],
+            "l2_leaf_reg": best["l2_leaf_reg"],
+            "catboost_ndcg10_mean": best["key"][0],
+            "delta_vs_best_baseline_min": best["key"][1],
+        },
+    }
+    return best["per_split"], best["eval_info"], tuning
 
 
 def _gate(per_split: dict, summary: dict) -> dict:
@@ -383,6 +603,10 @@ def _run(
     auto: bool,
     auto_threshold: int,
     requested_version: str | None,
+    algo: str = "binary",
+    depth: int = 3,
+    l2_leaf_reg: int = 3,
+    tune_grid: bool = False,
 ) -> int:
     if llm_weight <= 0:
         include_llm_labels = False
@@ -408,12 +632,39 @@ def _run(
             f"{expert_count - last_count} >= {auto_threshold}."
         )
 
-    per_split, eval_info = evaluate_temporal_splits(
+    eff_llm_weight = llm_weight if include_llm_labels else 0.0
+    splits = _build_splits(
         include_llm_labels=include_llm_labels,
         llm_weight=llm_weight,
         llm_cap_ratio=llm_cap_ratio,
         pool_negatives=pool_negatives,
     )
+    tuning = None
+    if tune_grid:
+        print(
+            "Перебор конфигураций: algorithm x depth 4-6 x "
+            "l2_leaf_reg 3,5,10 ..."
+        )
+        per_split, eval_info, tuning = _tune_grid(
+            splits, llm_weight=eff_llm_weight
+        )
+        selected = tuning.get("selected") or {}
+        algo = selected.get("algorithm", algo)
+        depth = int(selected.get("depth", depth))
+        l2_leaf_reg = int(selected.get("l2_leaf_reg", l2_leaf_reg))
+        print(
+            f"Выбрана конфигурация: algorithm={algo}, depth={depth}, "
+            f"l2_leaf_reg={l2_leaf_reg} (по mean NDCG@10 на срезах)."
+        )
+    else:
+        per_split, eval_info = _evaluate_config(
+            splits,
+            algo=algo,
+            depth=depth,
+            l2_leaf_reg=l2_leaf_reg,
+            llm_weight=eff_llm_weight,
+            verbose=True,
+        )
     summary = eval_info["summary"]
     gate = _gate(per_split, summary)
     print(
@@ -426,9 +677,13 @@ def _run(
         print("eval-only: артефакты и registry не изменяются.")
         payload = {
             "expert_count": expert_count,
+            "algorithm": algo,
+            "depth": depth,
+            "l2_leaf_reg": l2_leaf_reg,
             "include_llm_labels": include_llm_labels,
-            "llm_weight": llm_weight if include_llm_labels else 0.0,
+            "llm_weight": eff_llm_weight,
             "llm_cap_ratio": llm_cap_ratio if include_llm_labels else 0.0,
+            "tuning": tuning,
             "metrics": eval_info,
             "gate": gate,
         }
@@ -448,13 +703,14 @@ def _run(
     if train_df is None or len(train_df) == 0:
         print("Нет данных для обучения финальной модели.")
         return 1
-    final_model = _train_model(train_df)
-    feature_importance = {
-        str(name): float(value)
-        for name, value in zip(
-            FEATURES, final_model.get_feature_importance()
-        )
-    }
+    final_model, final_used_df = _train_model(
+        train_df,
+        algo=algo,
+        depth=depth,
+        l2_leaf_reg=l2_leaf_reg,
+        llm_weight=eff_llm_weight,
+    )
+    feature_importance = _feature_importance(final_model)
     print(
         "Feature importance (финальная модель): "
         + ", ".join(
@@ -479,28 +735,52 @@ def _run(
         train_df["label_source"].value_counts().to_dict()
         if len(train_df) else {}
     )
+    final_llm_used = (
+        int((final_used_df["label_source"] == "llm").sum())
+        if "label_source" in final_used_df.columns else 0
+    )
+    catboost_params = dict(CATBOOST_PARAMS)
+    catboost_params["depth"] = int(depth)
+    catboost_params["l2_leaf_reg"] = int(l2_leaf_reg)
+    catboost_params["loss_function"] = (
+        "YetiRank" if algo == "yetirank" else "Logloss"
+    )
     metadata = {
         "version": version,
         "created_at": model_registry.utc_now_iso(),
         "git_commit": _git_commit(),
         "artifact": str(model_file),
+        "algorithm": algo,
+        "loss_function": catboost_params["loss_function"],
         "features": list(FEATURES),
         "feature_importance": feature_importance,
-        "catboost_params": dict(CATBOOST_PARAMS),
+        "catboost_params": catboost_params,
         "expert_count": expert_count,
         "include_llm_labels": bool(include_llm_labels),
         "llm_weight": float(llm_weight) if include_llm_labels else 0.0,
         "llm_cap_ratio": (
             float(llm_cap_ratio) if include_llm_labels else 0.0
         ),
+        "llm_max_rows_per_expert": (
+            float(LLM_MAX_ROWS_PER_EXPERT) if include_llm_labels else 0.0
+        ),
+        "yetirank_llm_weight_handling": (
+            "row_subsample: round(expert_train * llm_weight) LLM-строк, "
+            "т.к. pairwise YetiRank не поддерживает object weights"
+            if algo == "yetirank" and include_llm_labels else None
+        ),
         "neg_sample_ratio": 5,
         "pool_negatives": bool(pool_negatives),
+        "hard_negatives": bool(pool_negatives),
         "train_rows": int(len(train_df)),
+        "final_train_rows_used": int(len(final_used_df)),
+        "final_llm_rows_used": final_llm_used,
         "train_counts": {
             "expert": int(train_counts.get("expert", 0)),
             "sampled": int(train_counts.get("sampled", 0)),
             "llm": int(train_counts.get("llm", 0)),
         },
+        "tuning": tuning,
         "splits": eval_info["splits"],
         "metrics": {
             "per_split": per_split,
@@ -519,10 +799,27 @@ def _run(
         "gate": gate,
         "decision": "promoted" if gate["passed"] else "rejected",
         "notes": (
+            "Признаки v5: is_contemporary, is_spb, days_to_start_at_cutoff "
+            "(относительно даты cutoff среза), similarity; "
+            "days_to_start_at_cutoff возвращён после Gate 0 v5 (17 дат "
+            "записаны в events, NaN в expert-train <20%, PSI <1.0); "
+            "is_active_at_cutoff исключён из FEATURES из-за признакового "
+            "смещения состава train (importance 41.67% в v4, корреляция с "
+            "экспертным target ~0/отрицательная); date_missing_flag и "
+            "expert_skip_penalty в FEATURES не входят; "
+            f"модель: algorithm={algo}, loss={catboost_params['loss_function']}, "
+            f"depth={depth}, l2_leaf_reg={l2_leaf_reg}; "
             "LLM-метки используются только в train (expert_status IS NULL, "
-            "like/skip, вес llm_weight, cap), uncertain исключён; "
-            "тест — только expert liked/skipped после cutoff; "
-            "RANKER_ENABLED автоматически не включается."
+            "like/skip, вес llm_weight<=0.1, cap по весу и 1:1 сэмплирование "
+            "строк к экспертным; llm_cap_ratio<=0 — без cap по весу); "
+            "для YetiRank (pairwise не поддерживает object weights) вес LLM "
+            "аппроксимируется детерминированным сабсэмплированием LLM-строк "
+            "до round(expert_train * llm_weight); "
+            "uncertain исключён из меток; hard negatives — актуальный пул "
+            "на дату cutoff с датами и сортировкой по similarity к "
+            "train-профилю; тест — только expert liked/skipped после cutoff; "
+            "similarity строго по train-профилю; RANKER_ENABLED "
+            "автоматически не включается."
         ),
     }
     model_registry.record_version(metadata)
@@ -582,6 +879,30 @@ def main() -> None:
         default=None,
         help="явное имя версии (ranker_vN); по умолчанию следующий номер",
     )
+    parser.add_argument(
+        "--algo",
+        choices=["binary", "yetirank"],
+        default="binary",
+        help="binary (CatBoostClassifier) или yetirank (CatBoostRanker)",
+    )
+    parser.add_argument(
+        "--depth",
+        type=int,
+        default=3,
+        help="глубина дерева CatBoost (по умолчанию 3)",
+    )
+    parser.add_argument(
+        "--l2-leaf-reg",
+        type=int,
+        default=3,
+        help="l2_leaf_reg CatBoost (по умолчанию 3)",
+    )
+    parser.add_argument(
+        "--tune-grid",
+        action="store_true",
+        help="перебор binary+YetiRank x depth 4-6 x l2_leaf_reg 3,5,10; "
+             "выбор лучшей конфигурации по mean NDCG@10 на срезах",
+    )
     args = parser.parse_args()
     code = _run(
         include_llm_labels=args.with_llm_labels,
@@ -592,6 +913,10 @@ def main() -> None:
         auto=args.auto,
         auto_threshold=args.auto_threshold,
         requested_version=args.version,
+        algo=args.algo,
+        depth=args.depth,
+        l2_leaf_reg=args.l2_leaf_reg,
+        tune_grid=args.tune_grid,
     )
     raise SystemExit(code)
 

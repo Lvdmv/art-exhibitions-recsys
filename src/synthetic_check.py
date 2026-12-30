@@ -19,6 +19,7 @@ import json
 import random
 import time
 from collections import defaultdict
+from datetime import date
 
 import numpy as np
 import pandas as pd
@@ -29,7 +30,9 @@ from sqlalchemy import text
 import config
 from src.database.db import engine
 from src.ranking import retrieval
+from src.ranking.build_dataset import FEATURES
 from src.ranking.collab import ALSModel, ItemKNNModel
+from src.ranking.features import date_features
 from src.ranking.serving import event_is_contemporary
 
 _POSITIVE_ACTIONS = ("like", "click")
@@ -88,7 +91,8 @@ def _load_synthetic_interactions():
     with engine.connect() as conn:
         rows = conn.execute(text("""
             SELECT ui.user_id, ui.event_id, ui.action, ui.meta,
-                   e.category, e.llm_genre, e.city, e.start_date, e.embedding
+                   e.category, e.llm_genre, e.city, e.start_date, e.end_date,
+                   e.embedding
             FROM user_interactions ui
             JOIN events e ON e.id = ui.event_id
             WHERE ui.is_synthetic = TRUE
@@ -301,7 +305,9 @@ def check_ranker() -> dict:
                 "event_id": event_id,
                 "is_contemporary": 1 if event_is_contemporary(row) else 0,
                 "is_spb": 1 if row["city"] == "Санкт-Петербург" else 0,
-                "has_date": 1 if row["start_date"] is not None else 0,
+                **date_features(
+                    row["start_date"], row.get("end_date"), date.today()
+                ),
                 "similarity": similarity,
                 "target": 1 if row["action"] in _POSITIVE_ACTIONS else 0,
                 "weight": 1.0 if row["action"] == "like" else (
@@ -323,7 +329,7 @@ def check_ranker() -> dict:
         mask = (df["event_id"] + df["user_id"]) % 5 == 0
         train_df, test_df = df[~mask], df[mask]
 
-    features = ["is_contemporary", "is_spb", "has_date", "similarity"]
+    features = list(FEATURES)
     model = CatBoostClassifier(iterations=100, depth=3, verbose=0)
     model.fit(
         train_df[features],
@@ -348,7 +354,7 @@ def check_ranker() -> dict:
         f"(users={test_df['user_id'].nunique()})."
     )
     print(
-        f"  CatBoost (4 фичи, как в predictor): AUC={auc:.3f}, "
+        f"  CatBoost (фичи v5, как в predictor): AUC={auc:.3f}, "
         f"NDCG@10={ndcg:.3f} (групп оценено {len(ndcgs)})."
     )
     return {

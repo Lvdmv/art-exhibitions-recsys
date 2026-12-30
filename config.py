@@ -42,7 +42,9 @@ EXPERT_SKIP_PENALTY = 0.25
 
 # Вес псевдо-меток LLM при обучении ранкера (warm-start, ниже экспертных;
 # события с expert_status используют только экспертную метку).
-LLM_LABEL_WEIGHT = 0.25
+# v4: вес <= 0.1 и 1:1 сэмплирование LLM-строк к экспертным (Gate 0 G0.18).
+LLM_LABEL_WEIGHT = 0.1
+LLM_MAX_ROWS_PER_EXPERT = 1.0
 
 # Диапазон user_id искусственных LLM-пользователей (не пересекается с
 # реальными VK id) и канал их действий в user_interactions.

@@ -48,6 +48,7 @@ from src.ranking.build_dataset import (
     cosine_similarity,
     temporal_cutoffs,
 )
+from src.ranking.features import date_features, to_date
 
 
 def _numeric_stats(values) -> dict:
@@ -372,6 +373,45 @@ def _leakage_checks(
                 actual = expert_train["expert_likes"].astype(int).to_numpy()
                 ok = bool(np.array_equal(expected, actual))
             checks["train_expert_likes_train_only_ok"] = ok
+    if len(test_df) and "expert_skip_penalty" in test_df.columns:
+        checks["test_expert_skip_penalty_nonzero"] = int(
+            (pd.to_numeric(
+                test_df["expert_skip_penalty"], errors="coerce"
+            ).fillna(0.0) != 0).sum()
+        )
+    if len(llm_df) and "llm_status" in llm_df.columns:
+        checks["llm_uncertain_rows_in_train"] = int(
+            (llm_df["llm_status"] == "uncertain").sum()
+        )
+    if cutoff is not None and len(test_df):
+        cutoff_day = cutoff.date() if hasattr(cutoff, "date") else cutoff
+        mismatches = 0
+        d2s_mismatches = 0
+        checked_dates = 0
+        for _, rec in test_df.iterrows():
+            start = to_date(rec.get("start_date"))
+            end = to_date(rec.get("end_date"))
+            if start is None and end is None:
+                continue
+            feats = date_features(
+                rec.get("start_date"), rec.get("end_date"), cutoff_day
+            )
+            expected = feats["is_active_at_cutoff"]
+            actual = rec.get("is_active_at_cutoff")
+            if actual is None or int(actual) != int(expected):
+                mismatches += 1
+            expected_d2s = feats["days_to_start_at_cutoff"]
+            actual_d2s = rec.get("days_to_start_at_cutoff")
+            if expected_d2s != expected_d2s:  # NaN
+                if not (actual_d2s is None or actual_d2s != actual_d2s):
+                    d2s_mismatches += 1
+            elif actual_d2s is None or actual_d2s != actual_d2s or \
+                    abs(float(actual_d2s) - float(expected_d2s)) > 1e-9:
+                d2s_mismatches += 1
+            checked_dates += 1
+        checks["date_features_cutoff_mismatches"] = mismatches
+        checks["days_to_start_cutoff_mismatches"] = d2s_mismatches
+        checks["date_features_checked_rows"] = checked_dates
     if cutoff is not None:
         for name, frame in (("sampled", sampled_df), ("llm", llm_df)):
             if len(frame) and "created_at" in frame.columns:
@@ -493,23 +533,24 @@ def llm_label_diagnostics() -> dict:
     )
     records = []
     for row in rows:
-        features = _row_features(row, profile)
-        records.append({
+        features = _row_features(
+            row, profile, cutoff_date=date.today()
+        )
+        record = {
             "target": 1 if row["llm_status"] == "like" else 0,
             "llm_score": row["llm_score"],
-            "is_contemporary": features["is_contemporary"],
-            "is_spb": features["is_spb"],
-            "has_date": features["has_date"],
-            "similarity": features["similarity"],
             "has_summary": 1 if row["summary"] else 0,
             "summary_len": len(row["summary"] or ""),
-        })
+        }
+        for feat in FEATURES:
+            record[feat] = features[feat]
+        records.append(record)
     if not records:
         return {"rows": 0}
     frame = pd.DataFrame(records)
     corr = {}
     for col in (
-        "is_contemporary", "is_spb", "has_date", "similarity",
+        *FEATURES,
         "llm_score", "has_summary", "summary_len",
     ):
         if col not in frame.columns:

@@ -1043,8 +1043,10 @@ def rank_candidates(
     """Второй этап стадии ранжирования: версионный CatBoost или baseline.
 
     При RANKER_ENABLED=True и доступной активной версии пересортировывает
-    кандидатов по CatBoost-score (4 признака: is_contemporary, is_spb,
-    has_date, similarity). При любой ошибке (флаг выключен, нет модели/реестра,
+    кандидатов по CatBoost-score (признаки v5: is_contemporary, is_spb,
+    days_to_start_at_cutoff, similarity; старые v1/v2/v3/v4 — по
+    feature_names_ модели).
+    При любой ошибке (флаг выключен, нет модели/реестра,
     нет catboost/pandas, ошибка инференса) возвращает исходный порядок как
     baseline. На каждое событие ставится model_version ("ranker_vN" или
     "baseline") — он попадает в explain и user_interactions.meta.
@@ -1062,7 +1064,9 @@ def rank_candidates(
                 )
                 for event in events
             ]
-            scores = predictor.predict_batch(events, similarities=similarities)
+            scores = predictor.predict_batch(
+                events, similarities=similarities, today=today
+            )
             if scores is not None and len(scores) == len(events):
                 indexed = list(enumerate(events))
                 indexed.sort(key=lambda pair: (-float(scores[pair[0]]), pair[0]))

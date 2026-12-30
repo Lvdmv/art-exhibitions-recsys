@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (42 колонки).
+-- Соответствует фактической структуре таблицы events в рабочей БД (47 колонок).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -43,6 +43,12 @@ CREATE TABLE IF NOT EXISTS events (
     image_title           TEXT,
     image_author          TEXT,
     published_at  TIMESTAMP,
+    -- provenance дат, восстановленных/проверенных отдельным прогоном (vision/text)
+    date_source          VARCHAR(20),
+    date_confidence      VARCHAR(16),
+    year_source          VARCHAR(16),
+    day_of_week_check    VARCHAR(8),
+    training_eligible    BOOLEAN,
     -- разметка эксперта: когда и кем поставлена метка
     labeled_at    TIMESTAMP,
     labeled_by    BIGINT,
@@ -87,6 +93,11 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_event_type VARCHAR(30);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_event_type_at TIMESTAMP;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_genre VARCHAR(30);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_genre_at TIMESTAMP;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS date_source VARCHAR(20);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS date_confidence VARCHAR(16);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS year_source VARCHAR(16);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS day_of_week_check VARCHAR(8);
+ALTER TABLE events ADD COLUMN IF NOT EXISTS training_eligible BOOLEAN;
 
 DO $$
 BEGIN

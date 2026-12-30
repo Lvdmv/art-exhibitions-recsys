@@ -193,7 +193,7 @@ docker compose --env-file ../.env up -d --build
 - [x] Гибридный retrieval (текст + CLIP), дедупликация дублей, фильтр `rejected`.
 - [x] VK-бот выдачи и VK-бот разметки.
 - [x] Автоматический ежедневный запуск через Airflow.
-- [x] Версионный ранкер CatBoost (`models/registry.json`, `predictor.py`, `train_ranker.py`): честные временные срезы + baselines + гейт; `RANKER_ENABLED=False` (baseline) до стабильного прироста; `model_version` в explain/meta; откат через CLI/флаг.
+- [x] Версионный ранкер CatBoost (`models/registry.json`, `predictor.py`, `train_ranker.py`): честные временные срезы + baselines + гейт; `RANKER_ENABLED=False` (baseline) до стабильного прироста; `model_version` в explain/meta; откат через CLI/флаг; FEATURES v5 (`is_contemporary`, `is_spb`, `days_to_start_at_cutoff`, `similarity`), кандидаты фичеинжиниринга и Gate 0 — `src/ranking/feature_candidates.py`.
 - [x] Collaborative-кандидаты (ItemKNN на numpy) за `COLLAB_ENABLED=False` и `COLLAB_MIN_REAL_USERS=3`, только по реальным `user_interactions`; fallback на content-based.
 - [ ] Веса text/CLIP (`IMAGE_SIMILARITY_WEIGHT`) пересчитать по leave-one-user-out, когда появится несколько пользователей (сейчас 0.5; 0.6/0.4 — только после накопления skip/лайков).
 - [ ] Включить collaborative в прод после накопления >= 3 реальных пользователей и сотен пересечений (метрики проверить на реальных, не синтетических данных).

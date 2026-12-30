@@ -6,6 +6,18 @@
     в тест не попадают никогда;
   * профиль пользователя (similarity) строится только по train-лайкам
     эксперта до cutoff — без утечки из теста;
+  * v5: FEATURES = is_contemporary, is_spb, days_to_start_at_cutoff,
+    similarity. days_to_start_at_cutoff возвращён после Gate 0 v5 (после
+    записи 17 training_eligible дат в events: NaN в expert-train <20%,
+    PSI <1.0 на всех срезах). is_active_at_cutoff исключён из FEATURES:
+    importance в v4 был раздут за счёт состава train (sampled-негативы
+    почти все active=1, LLM-строки почти все active=0), корреляция с
+    экспертным target около нуля/отрицательная; признак остаётся в
+    date_features/диагностике, но не подаётся в модель. date_missing_flag
+    и expert_skip_penalty в FEATURES не входят (expert_skip_penalty —
+    пост-ранговый штраф в feed.py); датные признаки считаются относительно
+    даты cutoff среза (или сегодняшней даты для полной модели), без
+    будущих данных;
   * LLM-псевдо-метки (like/skip, expert_status IS NULL, вес llm_weight,
     uncertain исключён) добавляются в train только для событий, созданных
     до cutoff; при появлении expert_status LLM-метка игнорируется;
@@ -13,9 +25,14 @@
     при включённых LLM-метках события с llm_status like/skip исключаются из
     sampled-пула (uncertain как метка не обучается, но может сэмплироваться
     как неразмеченный негатив);
+  * hard negatives (pool_negatives=True): sampled-негативы только из
+    актуального пула на дату cutoff, с датами и embedding, отсортированные
+    по similarity к train-профилю (самые сложные негативы — первыми);
   * cap LLM-вклада: суммарный вес LLM-строк <= llm_cap_ratio * вес
     экспертных train-строк; при превышении LLM-строки детерминированно
-    сабсэмплируются (seed).
+    сабсэмплируются (seed). llm_cap_ratio <= 0 — без cap по весу;
+  * v4: дополнительно 1:1 сэмплирование LLM-строк к экспертным train-строкам
+    (LLM_MAX_ROWS_PER_EXPERT=1.0): не более expert_train LLM-строк.
 """
 
 from __future__ import annotations
@@ -26,15 +43,22 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
-from config import LLM_LABEL_WEIGHT
+from config import LLM_LABEL_WEIGHT, LLM_MAX_ROWS_PER_EXPERT
 from src.database.db import engine
+from src.ranking.features import date_features
 from src.ranking.retrieval import (
     ASSUMED_DURATION_SQL,
+    MAX_EVENT_AGE_SQL,
     MAX_EVENT_DURATION_SQL,
 )
 from src.ranking.serving import event_is_contemporary
 
-FEATURES = ["is_contemporary", "is_spb", "has_date", "similarity"]
+FEATURES = [
+    "is_contemporary",
+    "is_spb",
+    "days_to_start_at_cutoff",
+    "similarity",
+]
 EXPERT_STATUSES = ("liked", "skipped")
 LLM_STATUSES = ("like", "skip")
 
@@ -81,13 +105,23 @@ def _similarity_for(row, profile) -> float:
     return cosine_similarity(vec, profile)
 
 
-def _row_features(row, profile) -> dict:
+def _row_features(
+    row,
+    profile,
+    cutoff_date: date | None = None,
+) -> dict:
+    if cutoff_date is None:
+        cutoff_date = date.today()
+    date_feats = date_features(
+        row.get("start_date"), row.get("end_date"), cutoff_date
+    )
     return {
         "id": int(row["id"]),
         "event_id": int(row["id"]),
         "is_contemporary": 1 if event_is_contemporary(row) else 0,
         "is_spb": 1 if row["city"] == "Санкт-Петербург" else 0,
-        "has_date": 1 if row["start_date"] else 0,
+        "is_active_at_cutoff": date_feats["is_active_at_cutoff"],
+        "days_to_start_at_cutoff": date_feats["days_to_start_at_cutoff"],
         "similarity": _similarity_for(row, profile),
         "category": row["category"],
         "llm_genre": row.get("llm_genre"),
@@ -132,7 +166,12 @@ def _load_llm_rows(cutoff):
 
 
 def _load_sampled_rows(
-    cutoff, limit, pool_negatives, rng, exclude_llm_labeled: bool = False
+    cutoff,
+    limit,
+    pool_negatives,
+    rng,
+    exclude_llm_labeled: bool = False,
+    profile=None,
 ):
     if limit <= 0:
         return []
@@ -152,12 +191,18 @@ def _load_sampled_rows(
     if pool_negatives:
         today = cutoff.date() if cutoff is not None else date.today()
         params["today"] = datetime.combine(today, time.min)
+        # Актуальный пул на дату cutoff: идущие/будущие события с датами,
+        # sanity по длительности и возрасту; "с датами" — start/end есть.
+        where.append("(start_date IS NOT NULL OR end_date IS NOT NULL)")
         where.append(
             "(start_date >= :today OR COALESCE(end_date, "
             f"start_date + {ASSUMED_DURATION_SQL}) >= :today)"
         )
         where.append(
             f"(end_date IS NULL OR end_date <= start_date + {MAX_EVENT_DURATION_SQL})"
+        )
+        where.append(
+            f"COALESCE(start_date, end_date) >= :today - {MAX_EVENT_AGE_SQL}"
         )
     # Детерминированная выборка в Python (seed), а не ORDER BY RANDOM().
     sql = f"""
@@ -168,6 +213,15 @@ def _load_sampled_rows(
     """
     with engine.connect() as conn:
         rows = [dict(r) for r in conn.execute(text(sql), params).mappings().all()]
+    if pool_negatives and profile is not None:
+        # Hard negatives: самые похожие на train-профиль события пула,
+        # которые всё ещё не размечены (expert_status IS NULL).
+        scored = [
+            (_similarity_for(row, profile), int(row["id"]), row)
+            for row in rows
+        ]
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [row for _score, _id, row in scored[: int(limit)]]
     if len(rows) <= limit:
         return rows
     chosen = rng.choice(len(rows), size=limit, replace=False)
@@ -175,12 +229,19 @@ def _load_sampled_rows(
 
 
 def _parse_llm_rows(
-    llm_raw, profile, llm_weight, expert_train_count, llm_cap_ratio, rng,
+    llm_raw,
+    profile,
+    llm_weight,
+    expert_train_count,
+    llm_cap_ratio,
+    rng,
+    cutoff_date=None,
+    llm_max_rows_per_expert=None,
 ):
-    """Собирает LLM-строки и применяет cap на суммарный effective weight."""
+    """Собирает LLM-строки и применяет weight cap и 1:1 cap по числу строк."""
     records = []
     for row in llm_raw:
-        features = _row_features(row, profile)
+        features = _row_features(row, profile, cutoff_date)
         records.append({
             **features,
             "target": 1 if row["llm_status"] == "like" else 0,
@@ -213,6 +274,22 @@ def _parse_llm_rows(
             f"effective={len(records) * llm_weight:.1f} <= "
             f"{llm_cap_ratio * expert_train_count:.1f})"
         )
+    if llm_max_rows_per_expert is None:
+        llm_max_rows_per_expert = LLM_MAX_ROWS_PER_EXPERT
+    if llm_max_rows_per_expert and llm_max_rows_per_expert > 0:
+        row_cap = int(float(expert_train_count) * float(llm_max_rows_per_expert))
+        if len(records) > row_cap:
+            before_rows = len(records)
+            if row_cap <= 0:
+                records = []
+            else:
+                chosen = rng.choice(len(records), size=row_cap, replace=False)
+                records = [records[idx] for idx in sorted(int(i) for i in chosen)]
+            print(
+                f"LLM row cap: {before_rows} -> {len(records)} строк "
+                f"(max_rows_per_expert={llm_max_rows_per_expert}, "
+                f"expert_train={expert_train_count})"
+            )
     return records
 
 
@@ -249,13 +326,17 @@ def build_split(
         train_experts = [r for r in experts if r["ts"] < cutoff_time]
         test_experts = [r for r in experts if r["ts"] >= cutoff_time]
 
+    cutoff_date = (
+        cutoff_time.date() if cutoff_time is not None else date.today()
+    )
+
     profile = _build_profile(
         [r for r in train_experts if r["expert_status"] == "liked"]
     )
 
     train_records = []
     for row in train_experts:
-        features = _row_features(row, profile)
+        features = _row_features(row, profile, cutoff_date)
         train_records.append({
             **features,
             "target": 1 if row["expert_status"] == "liked" else 0,
@@ -271,7 +352,9 @@ def build_split(
 
     test_records = []
     for row in test_experts:
-        features = _row_features(row, profile)
+        # Тестовые метки не участвуют в признаках (similarity — только
+        # по train-профилю, is_active_at_cutoff — по датам события).
+        features = _row_features(row, profile, cutoff_date)
         test_records.append({
             **features,
             "target": 1 if row["expert_status"] == "liked" else 0,
@@ -306,9 +389,10 @@ def build_split(
         pool_negatives,
         rng,
         exclude_llm_labeled=bool(include_llm_labels),
+        profile=profile,
     )
     for row in sampled_raw:
-        features = _row_features(row, profile)
+        features = _row_features(row, profile, cutoff_date)
         train_records.append({
             **features,
             "target": 0,
@@ -332,6 +416,7 @@ def build_split(
             len(train_experts),
             llm_cap_ratio,
             rng,
+            cutoff_date=cutoff_date,
         )
         llm_count = len(llm_records)
         for rec in llm_records:
@@ -344,6 +429,7 @@ def build_split(
     meta = {
         "split": split_name,
         "cutoff_time": cutoff_time.isoformat() if cutoff_time else None,
+        "cutoff_date": cutoff_date.isoformat(),
         "expert_rows_total": len(experts),
         "expert_train": len(train_experts),
         "expert_test": len(test_experts),
@@ -357,9 +443,13 @@ def build_split(
         "llm_train": llm_count,
         "llm_weight": float(llm_weight) if include_llm_labels else 0.0,
         "llm_cap_ratio": float(llm_cap_ratio) if include_llm_labels else 0.0,
+        "llm_max_rows_per_expert": (
+            float(LLM_MAX_ROWS_PER_EXPERT) if include_llm_labels else 0.0
+        ),
         "include_llm_labels": bool(include_llm_labels),
         "neg_sample_ratio": int(neg_sample_ratio),
         "pool_negatives": bool(pool_negatives),
+        "hard_negatives": bool(pool_negatives),
         "train_rows": len(train_df),
         "test_rows": len(test_df),
         "profile_likes": (
