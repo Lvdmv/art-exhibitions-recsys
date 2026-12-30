@@ -48,6 +48,9 @@ from src.ranking.serving import (
     _is_llm_garbage,
     _quoted_titles,
     _source_group_key,
+    _titles_fuzzy_match,
+    _venue_keys,
+    _venues_match,
     classify_event_type,
     gallery_name,
     normalize_genre,
@@ -336,54 +339,71 @@ def _dedupe_referenced_posts_excluding(
 
 
 def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
-    """Схлопывает посты одного сообщества об одной выставке одного художника.
+    """Схлопывает дубли одной выставки в одной галерее.
 
-    Правило: та же галерея/сообщество, пересекаются даты и в заголовках
-    есть общее имя художника. Оставляем событие с приоритетом
-    serving._duplicate_priority (сайт, наличие end_date, свежесть).
-    Вся группа дублей скрывается, если какой-то её участник скрыт/в exclude.
+    Правило: пересекаются даты и выполняется хотя бы одно из условий:
+      * общая площадка (venue из адреса/названия галереи, в т.ч. разные
+        source_id/группы вроде art_exhibitions_spb и colorslifegallery);
+      * та же группа источника (если venue не извлечь).
+    При этом заголовки должны совпадать по имени художника или fuzzy
+    (token_set_ratio >= 86 после снятия префикса «Открывая новые имена»).
+    Оставляем событие с приоритетом serving._duplicate_priority
+    (сайт, наличие end_date, свежесть). Вся группа дублей скрывается,
+    если какой-то её участник скрыт/в exclude.
     """
     exclude_ids = exclude_ids or set()
-    groups: dict[str, list] = defaultdict(list)
-    for event in events:
-        groups[_source_group_key(event)].append(event)
-
-    result = []
-    for group_events in groups.values():
-        ordered = sorted(
-            group_events, key=_duplicate_priority, reverse=True
+    ordered = sorted(events, key=_duplicate_priority, reverse=True)
+    # [venue_keys, group_key, artists, date_range, event, hidden]
+    kept: list[list] = []
+    for event in ordered:
+        venue_keys = _venue_keys(event)
+        group_key = _source_group_key(event)
+        artists = _artist_name_keys(event.get("title"))
+        date_range = _date_range(event)
+        is_hidden = bool(event.get("_hidden")) or (
+            int(event["id"]) in exclude_ids
         )
-        # [artists, date_range, event, hidden]
-        kept: list[list] = []
-        for event in ordered:
-            artists = _artist_name_keys(event.get("title"))
-            date_range = _date_range(event)
-            is_hidden = bool(event.get("_hidden")) or (
-                int(event["id"]) in exclude_ids
-            )
-            matched = None
-            if artists and date_range is not None:
-                for cluster in kept:
-                    other_artists, other_range = cluster[0], cluster[1]
-                    if not artists & other_artists or other_range is None:
-                        continue
-                    if (
-                        date_range[0] <= other_range[1]
-                        and other_range[0] <= date_range[1]
-                    ):
-                        matched = cluster
-                        break
-            if matched is not None:
-                matched[3] = matched[3] or is_hidden
-                continue
-            kept.append([artists, date_range, event, is_hidden])
-        for cluster in kept:
-            event = cluster[2]
-            if cluster[3]:
-                event.pop("_hidden", None)
-                continue
+        matched = None
+        if date_range is not None:
+            for cluster in kept:
+                other_venues, other_group, other_artists, other_range = (
+                    cluster[0], cluster[1], cluster[2], cluster[3]
+                )
+                if other_range is None:
+                    continue
+                if not (
+                    date_range[0] <= other_range[1]
+                    and other_range[0] <= date_range[1]
+                ):
+                    continue
+                same_place = _venues_match(venue_keys, other_venues) or (
+                    group_key == other_group
+                )
+                if not same_place:
+                    continue
+                same_title = bool(
+                    (artists and other_artists and artists & other_artists)
+                    or _titles_fuzzy_match(
+                        event.get("title"), cluster[4].get("title")
+                    )
+                )
+                if same_title:
+                    matched = cluster
+                    break
+        if matched is not None:
+            matched[5] = matched[5] or is_hidden
+            continue
+        kept.append(
+            [venue_keys, group_key, artists, date_range, event, is_hidden]
+        )
+    result = []
+    for cluster in kept:
+        event = cluster[4]
+        if cluster[5]:
             event.pop("_hidden", None)
-            result.append(event)
+            continue
+        event.pop("_hidden", None)
+        result.append(event)
     return result
 
 

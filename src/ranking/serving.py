@@ -8,6 +8,7 @@
 
 import re
 from datetime import date, datetime, time
+from difflib import SequenceMatcher
 from typing import Optional, Sequence
 
 from galleries_config import (
@@ -18,6 +19,54 @@ from galleries_config import (
 from src.ranking.retrieval import effective_end_date, retrieve_candidates
 
 _TITLE_NOISE_RE = re.compile(r"[^0-9a-zа-я]+")
+# Префикс конкурса «Открывая новые имена-2026.» не отличает одну выставку
+# от другой: «Открывая новые имена-2026. МЫ: Единство в многообразии» и
+# «МЫ: Единство в многообразии» — один анонс.
+_TITLE_PREFIX_RE = re.compile(
+    r"^\s*[«\"“„']*\s*открывая\s+новые\s+имена\s*[-–—]?\s*20\d{2}"
+    r"\s*[.»\"“”„']*\s*",
+    re.IGNORECASE,
+)
+_TITLE_WORD_RE = re.compile(r"[0-9a-zа-я]+")
+_VENUE_WORD_RE = re.compile(r"[0-9a-zа-я]+")
+_ADDRESS_ABBREVIATIONS = {
+    "пр": "проспект",
+    "просп": "проспект",
+    "ул": "улица",
+    "пер": "переулок",
+    "наб": "набережная",
+    "пл": "площадь",
+    "д": "дом",
+}
+_VENUE_GENERIC_WORDS = {
+    "галерея",
+    "галереи",
+    "галерею",
+    "галерее",
+    "художественная",
+    "художественной",
+    "художественный",
+    "художественного",
+    "выставка",
+    "выставки",
+    "выставочный",
+    "выставочного",
+    "зал",
+    "зала",
+    "пространство",
+    "пространства",
+    "центр",
+    "центра",
+    "музей",
+    "музея",
+    "фонд",
+    "фонда",
+    "поддержки",
+    "искусства",
+    "им",
+    "имени",
+}
+_SAME_ARTIST_FUZZY_THRESHOLD = 86.0
 
 # Явные даты в тексте поста/афиши: 25.12.2026, 2026-12-25,
 # «25 декабря», «14–20 декабря», «17 декабря».
@@ -315,9 +364,127 @@ def event_is_contemporary(event) -> bool:
 
 
 def normalize_title(title: Optional[str]) -> str:
-    """Нормализация заголовка для схлопывания дублей-перепостов."""
+    """Нормализация заголовка для схлопывания дублей-перепостов.
+
+    Убирает префикс конкурса «Открывая новые имена-20XX», кавычки и
+    пунктуацию, чтобы «Открывая новые имена-2026. МЫ: Единство в
+    многообразии» и «МЫ: Единство в многообразии» давали один ключ.
+    """
     text = (title or "").lower().replace("ё", "е")
+    text = _TITLE_PREFIX_RE.sub("", text)
     return _TITLE_NOISE_RE.sub("", text)
+
+
+def _title_tokens(title: Optional[str]) -> set[str]:
+    text = (title or "").lower().replace("ё", "е")
+    text = _TITLE_PREFIX_RE.sub("", text)
+    return {tok for tok in _TITLE_WORD_RE.findall(text) if len(tok) >= 2}
+
+
+def _sequence_ratio(left: str, right: str) -> float:
+    if left == right:
+        return 100.0
+    if not left or not right:
+        return 0.0
+    return SequenceMatcher(None, left, right).ratio() * 100.0
+
+
+def _token_set_ratio(left: str, right: str) -> float:
+    """rapidfuzz-совместимый token_set_ratio без внешней зависимости."""
+    left_tokens = _title_tokens(left)
+    right_tokens = _title_tokens(right)
+    if not left_tokens or not right_tokens:
+        return 0.0
+    intersection = sorted(left_tokens & right_tokens)
+    if not intersection:
+        return 0.0
+    diff_left = sorted(left_tokens - right_tokens)
+    diff_right = sorted(right_tokens - left_tokens)
+    if not diff_left and not diff_right:
+        return 100.0
+    common = " ".join(intersection)
+    only_left = " ".join(intersection + diff_left)
+    only_right = " ".join(intersection + diff_right)
+    return max(
+        _sequence_ratio(common, only_left),
+        _sequence_ratio(common, only_right),
+        _sequence_ratio(only_left, only_right),
+    )
+
+
+def _titles_fuzzy_match(
+    left: Optional[str],
+    right: Optional[str],
+    threshold: float = _SAME_ARTIST_FUZZY_THRESHOLD,
+) -> bool:
+    """Одна ли это выставка по названию (с учётом префикса/кавычек)."""
+    norm_left = normalize_title(left)
+    norm_right = normalize_title(right)
+    if norm_left and norm_right and (
+        norm_left == norm_right
+        or (
+            min(len(norm_left), len(norm_right)) >= 8
+            and (norm_left in norm_right or norm_right in norm_left)
+        )
+    ):
+        return True
+    left_tokens = _title_tokens(left)
+    right_tokens = _title_tokens(right)
+    shared = left_tokens & right_tokens
+    if not shared:
+        return False
+    if len(shared) < 2 and max(len(tok) for tok in shared) < 5:
+        return False
+    return _token_set_ratio(left, right) >= threshold
+
+
+def _normalize_venue_text(text: Optional[str]) -> str:
+    lowered = (text or "").lower().replace("ё", "е")
+    words = _VENUE_WORD_RE.findall(lowered)
+    normalized = []
+    for word in words:
+        word = _ADDRESS_ABBREVIATIONS.get(word, word)
+        if word in _VENUE_GENERIC_WORDS:
+            continue
+        normalized.append(word)
+    return "".join(normalized)
+
+
+def _venue_keys(event) -> set[str]:
+    """Ключи площадки: название галереи из source/адреса и адрес.
+
+    Нужны для дублей между разными VK-сообществами: агрегатор
+    art_exhibitions_spb и colorslifegallery имеют разные source_id, но
+    один адрес «Большой пр. П.С., 7/4» и галерею «Краски жизни».
+    """
+    keys: set[str] = set()
+    texts: list[str] = []
+    address = str(event.get("address") or "").strip()
+    if address:
+        texts.append(address)
+        for match in re.findall(r"[«\"“„]([^»\"“”„\n]{2,100})[»\"”]", address):
+            texts.append(match)
+    name = gallery_name(event)
+    if name and name not in ("VK", "Неизвестная галерея"):
+        texts.append(name)
+    for text in texts:
+        key = _normalize_venue_text(text)
+        if len(key) >= 4:
+            keys.add(key)
+    return keys
+
+
+def _venues_match(left_keys: set[str], right_keys: set[str]) -> bool:
+    if not left_keys or not right_keys:
+        return False
+    for left in left_keys:
+        for right in right_keys:
+            if left == right:
+                return True
+            shorter, longer = sorted((left, right), key=len)
+            if len(shorter) >= 8 and shorter in longer:
+                return True
+    return False
 
 
 def gallery_name(event) -> str:
