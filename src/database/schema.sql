@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (47 колонок).
+-- Соответствует фактической структуре таблицы events в рабочей БД (49 колонок).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -80,6 +80,9 @@ CREATE TABLE IF NOT EXISTS events (
             'современное', 'классика', 'графика', 'мемориальная', 'другое'
         )
     ),
+    -- контракт контента (spec.md): NULL у старых записей до бэкфилла
+    content_type     TEXT,
+    is_single_event  BOOLEAN,
     CONSTRAINT events_source_source_id_key UNIQUE (source, source_id)
 );
 
@@ -98,6 +101,8 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS date_confidence VARCHAR(16);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS year_source VARCHAR(16);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS day_of_week_check VARCHAR(8);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS training_eligible BOOLEAN;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS content_type TEXT;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS is_single_event BOOLEAN;
 
 DO $$
 BEGIN
@@ -152,6 +157,8 @@ CREATE INDEX IF NOT EXISTS idx_events_llm_event_type
     ON events (llm_event_type);
 CREATE INDEX IF NOT EXISTS idx_events_llm_genre
     ON events (llm_genre);
+CREATE INDEX IF NOT EXISTS idx_events_content_type
+    ON events (content_type);
 
 -- HNSW-индекс для косинусного поиска по эмбеддингам (pgvector >= 0.5).
 -- Размерность vector(384) должна совпадать с config.EMBEDDING_DIM

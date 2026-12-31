@@ -102,6 +102,17 @@ F. Отчёт
 
 Агент показывает таблицу по каждому срезу: пункт | значение (train/test) | PASS/FAIL/WARN. Итог: Gate 0 PASS → можно обучать; FAIL → список что чинить, обучение не запускать.
 
+## Контракт контента (content_type)
+
+- `content_type` ∈ {event, digest, news, promo, merch, open_call, other}; `NULL` — для старых записей до бэкфилла.
+- `is_single_event` (bool): true — один пост = одна выставка/событие; false — компиляция/дайджест.
+- Заполняется: правила в `filter_events` (title + raw_text) + LLM в `llm_enricher`; fallback — эвристика `classify_event_type`.
+- В ленту (`feed.py`) попадают только `content_type = 'event'` и `is_single_event = true`.
+- `digest`, `news`, `promo`, `merch`, `open_call`, `other` — не в ленту (или отдельная лента/архив; не сейчас).
+- Safety-net для старых `NULL`: паттерны по title/raw_text (дайджест, digest, подборка, что посмотреть, что будет … на этой неделе, планы на выходные, куда сходить, новостн, анонс недели, итоги, обзор, режим работы, карта «гость», молодёжный билет, подписка, пушкинская карта, open-call).
+- Hard-маркеры (`акция`, `open_call`, `ярмарка`, `дайджест`, `промо`, `новость`) приоритетнее `llm_event_type='другое'`; fallback смотрит `title + summary + raw_text`, не только `title + summary`.
+- `limit=None` в `get_feed` не должен отдавать весь хвост: `other`/soft-типы — либо исключать, либо ограничивать глубину/выносить в отдельную вкладку (решение — пользователь).
+
 Примечания
 
 · expert_skip_penalty — не в FEATURES, но остаётся в feed.py как пост-ранговый штраф 0.25 (_annotate_expert_skip_penalty + _feed_sort_key) — не признак ранкера.
