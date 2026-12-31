@@ -1,3 +1,30 @@
+import logging
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+
+def _env_vk_id(name: str) -> int:
+    """VK ID из .env; пусто/ошибка → 0 с предупреждением, без падения."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        logger.warning("%s не задан в .env — используется 0", name)
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("%s не является целым числом — используется 0", name)
+        return 0
+    if value <= 0:
+        logger.warning("%s должен быть положительным — используется 0", name)
+        return 0
+    return value
+
+
 # Конфигурация NLP-моделей
 EMBEDDING_MODEL_NAME = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 EMBEDDING_DIM = 384
@@ -35,7 +62,7 @@ MY_LIKE_WEIGHT = 0.5
 MY_SKIP_WEIGHT = 0.4
 MY_CLICK_WEIGHT = 0.25
 
-# Экспертный skip (313006830, vk_recs_bot) не исключает событие из ленты,
+# Экспертный skip (<EXPERT_VK_ID>, vk_recs_bot) не исключает событие из ленты,
 # а мягко понижает его similarity-ранг на эту величину (не жёсткий бан).
 # Мой skip по-прежнему исключает событие, rejected исключается отдельно.
 EXPERT_SKIP_PENALTY = 0.25
@@ -75,9 +102,13 @@ COLLAB_MIN_REAL_USERS = 3
 # в explain/meta). like не исключается никогда.
 FEED_VIEW_COOLDOWN_DAYS = 3
 
+# VK ID владельца и эксперта — только из .env (плейсхолдеры в документации).
+OWNER_VK_ID = _env_vk_id("OWNER_VK_ID")
+EXPERT_VK_ID = _env_vk_id("EXPERT_VK_ID")
+
 # Пользователи-админы бота выдачи: видят служебную кнопку «?» (объяснение
 # показа) в карточке. Текстовая команда /why доступна всем.
-ADMIN_USER_IDS = frozenset({1602713})
+ADMIN_USER_IDS = frozenset({OWNER_VK_ID}) if OWNER_VK_ID else frozenset()
 
 # Антиспам VK API для ботов (src/bot/vk_anti_spam.py, vk_bot/vk_recs_bot):
 # debounce кнопок, минимальный интервал между сообщениями одному peer'у,

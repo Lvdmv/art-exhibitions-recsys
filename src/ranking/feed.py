@@ -25,6 +25,7 @@ from galleries_config import VK_GROUP_CITIES
 from config import (
     EXPERT_LIKE_WEIGHT,
     EXPERT_SKIP_PENALTY,
+    EXPERT_VK_ID,
     FEED_VIEW_COOLDOWN_DAYS,
     MY_CLICK_WEIGHT,
     MY_LIKE_WEIGHT,
@@ -59,8 +60,8 @@ from src.ranking.serving import (
 from src.user_tags import get_user_tags, match_event_tags
 
 # Эксперт, чьи лайки используются как «популярность» в cold-start.
-# Личные лайки 1602713 в глобальные предпочтения не попадают.
-EXPERT_USER_ID = 313006830
+# Личные лайки <OWNER_VK_ID> в глобальные предпочтения не попадают.
+EXPERT_USER_ID = EXPERT_VK_ID
 
 # Канал, действия из которого формируют личный профиль пользователя.
 # Разметка из vk_recs_bot — рабочая, а не вкусовая, поэтому в профиль
@@ -1227,7 +1228,7 @@ def get_feed(
       * не-выставочные (лекция/концерт/фестиваль/...) и «другое»
         (явная LLM-метка или fallback, включая анонсы/новости)
         понижаются ниже выставок;
-      * экспертный skip (313006830, vk_recs_bot) не исключается, а мягко
+      * экспертный skip (<EXPERT_VK_ID>, vk_recs_bot) не исключается, а мягко
         понижается на EXPERT_SKIP_PENALTY (0.25) к similarity-рангу;
       * open_call/ярмарка/акция исключаются (в т.ч. fallback при NULL).
 

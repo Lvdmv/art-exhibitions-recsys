@@ -1,7 +1,7 @@
 """Псевдо-разметка событий локальной LLM (llm_status/llm_score/llm_model).
 
 Оценивает события БЕЗ expert_status по профилю пользователя (по умолчанию
-1602713: его like/click/skip из user_interactions) и тексту описания.
+<OWNER_VK_ID>: его like/click/skip из user_interactions) и тексту описания.
 Пишет только в llm_status/llm_score/llm_model/llm_labeled_at; expert_status
 не трогает. При появлении экспертной метки LLM-метка игнорируется обучением.
 События с уже заполненной llm_status пропускаются (если не --reprocess).
@@ -9,7 +9,7 @@
 Примеры:
     python -m src.llm_user_labeler --dry-run --limit 10
     python -m src.llm_user_labeler --limit 50
-    python -m src.llm_user_labeler --all --user-id 1602713
+    python -m src.llm_user_labeler --all --user-id <OWNER_VK_ID>
 """
 
 import argparse
@@ -24,7 +24,7 @@ import config
 from src.database.db import engine
 from src.ranking.feed import ACTUAL_POOL_SQL
 
-DEFAULT_USER_ID = 1602713
+DEFAULT_USER_ID = config.OWNER_VK_ID
 PROFILE_SOURCE = "vk_bot"
 ALLOWED_STATUSES = ("like", "skip", "uncertain")
 _LLM_TIMEOUT_SECONDS = 300
