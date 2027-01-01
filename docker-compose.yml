@@ -40,6 +40,10 @@ services:
       POSTGRES_PORT: 5432
       VK_ACCESS_TOKEN: ${VK_ACCESS_TOKEN:-}
       VK_GROUP_TOKEN: ${VK_GROUP_TOKEN:-}
+      # Владелец бота: config.ADMIN_USER_IDS = {OWNER_VK_ID}. Без него
+      # кнопка «?» (объяснение показа) в карточке не показывается даже
+      # владельцу, т.к. в контейнере load_dotenv() не находит .env.
+      OWNER_VK_ID: ${OWNER_VK_ID:-}
     depends_on:
       db:
         condition: service_healthy

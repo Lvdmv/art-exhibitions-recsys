@@ -1896,4 +1896,12 @@ if __name__ == "__main__":
             f"🚀 VK бот выдачи запущен... "
             f"(сообщество {group_id}, PID {os.getpid()})"
         )
+        if not ADMIN_USER_IDS:
+            print(
+                "vk_bot: ADMIN_USER_IDS пуст — служебная кнопка «?» "
+                "(объяснение показа) не показывается никому, включая "
+                "владельца. Задайте OWNER_VK_ID в .env и прокиньте его в "
+                "контейнер (docker-compose.yml, environment сервиса vk_bot).",
+                flush=True,
+            )
         bot.run()
