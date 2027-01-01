@@ -1,6 +1,6 @@
 -- Схема БД art-exhibitions-recsys (PostgreSQL 15 + pgvector).
 -- Выполняется через src.database.db.init_db().
--- Соответствует фактической структуре таблицы events в рабочей БД (49 колонок).
+-- Соответствует фактической структуре таблицы events в рабочей БД (51 колонка).
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -84,6 +84,12 @@ CREATE TABLE IF NOT EXISTS events (
     -- контракт контента (spec.md): NULL у старых записей до бэкфилла
     content_type     TEXT,
     is_single_event  BOOLEAN,
+    -- признак «очередь LLM закрыта»: enricher (summary/category/
+    -- content_type) + llm_event_type + llm_genre. Раньше очередь
+    -- определялась по summary/category IS NULL и старые строки с уже
+    -- заполненными полями повторно не проверялись (см. llm_enricher).
+    llm_processed    BOOLEAN NOT NULL DEFAULT FALSE,
+    llm_processed_at TIMESTAMP,
     CONSTRAINT events_source_source_id_key UNIQUE (source, source_id)
 );
 
@@ -104,6 +110,8 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS day_of_week_check VARCHAR(8);
 ALTER TABLE events ADD COLUMN IF NOT EXISTS training_eligible BOOLEAN;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS content_type TEXT;
 ALTER TABLE events ADD COLUMN IF NOT EXISTS is_single_event BOOLEAN;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_processed BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE events ADD COLUMN IF NOT EXISTS llm_processed_at TIMESTAMP;
 
 DO $$
 BEGIN
@@ -163,6 +171,10 @@ CREATE INDEX IF NOT EXISTS idx_events_llm_genre
     ON events (llm_genre);
 CREATE INDEX IF NOT EXISTS idx_events_content_type
     ON events (content_type);
+
+-- Быстрый отбор незакрытой LLM-очереди (llm_processed = FALSE).
+CREATE INDEX IF NOT EXISTS idx_events_llm_processed
+    ON events (llm_processed) WHERE llm_processed = FALSE;
 
 -- HNSW-индекс для косинусного поиска по эмбеддингам (pgvector >= 0.5).
 -- Размерность vector(384) должна совпадать с config.EMBEDDING_DIM

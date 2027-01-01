@@ -57,25 +57,35 @@ def select_events(
     limit: int | None = None,
     all_events: bool = False,
     reprocess: bool = False,
+    ids: list[int] | None = None,
 ):
-    where = ["e.embedding IS NOT NULL"]
-    if not reprocess:
-        where.append(
-            "(e.llm_event_type IS NULL OR TRIM(e.llm_event_type) = '')"
-        )
-    if not all_events:
-        where.append(f"({ACTUAL_POOL_SQL})")
-        where.append(
-            "(e.end_date IS NULL OR "
-            "e.end_date <= e.start_date + INTERVAL '2 years')"
-        )
+    params = {}
+    if ids:
+        id_list = [int(i) for i in ids]
+        placeholders = ", ".join(f":id{i}" for i in range(len(id_list)))
+        params.update({f"id{i}": v for i, v in enumerate(id_list)})
+        where = [
+            f"e.id IN ({placeholders})",
+            "(e.expert_status IS NULL OR e.expert_status <> 'rejected')",
+        ]
+    else:
+        where = ["e.embedding IS NOT NULL"]
+        if not reprocess:
+            where.append(
+                "(e.llm_event_type IS NULL OR TRIM(e.llm_event_type) = '')"
+            )
+        if not all_events:
+            where.append(f"({ACTUAL_POOL_SQL})")
+            where.append(
+                "(e.end_date IS NULL OR "
+                "e.end_date <= e.start_date + INTERVAL '2 years')"
+            )
     sql = f"""
         SELECT e.id, e.title, e.category, e.summary, e.raw_text
         FROM events e
         WHERE {' AND '.join(where)}
         ORDER BY e.id
     """
-    params = {}
     if limit is not None and limit > 0:
         sql += " LIMIT :limit"
         params["limit"] = int(limit)
@@ -205,10 +215,11 @@ def label_event_types(
     reprocess: bool = False,
     dry_run: bool = False,
     progress_every: int = 1,
+    ids: list[int] | None = None,
 ):
     model = model or str(config.LLM_MODEL_NAME)
     rows = select_events(
-        limit=limit, all_events=all_events, reprocess=reprocess
+        limit=limit, all_events=all_events, reprocess=reprocess, ids=ids
     )
     print(
         f"LLM-тип события: модель={model}; событий в очереди: {len(rows)} "

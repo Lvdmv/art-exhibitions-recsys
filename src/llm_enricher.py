@@ -452,8 +452,15 @@ def parse_date(date_str):
         return None
 
 
-def enrich_with_llm(limit: int | None = None):
-    # Берем события, где не хватает summary/category и они ещё не отклонены.
+def enrich_with_llm(limit: int | None = None, mark_processed: bool = True):
+    """Обогащает незакрытую LLM-очередь (llm_processed = FALSE).
+
+    Очередь определяется явным маркером llm_processed, а не summary/category
+    IS NULL: старые строки с уже заполненными полями (например, «Эрарта
+    Премия») раньше не перепроверялись. mark_processed=False оставляет
+    маркер закрытия оркестратору (src.llm_queue), который ставит
+    llm_processed=TRUE только после llm_event_type и llm_genre.
+    """
     sql = """
         SELECT id, source, title, raw_text, published_at, created_at,
                start_date, end_date,
@@ -463,8 +470,8 @@ def enrich_with_llm(limit: int | None = None):
                image_start_date, image_end_date, image_dates_text,
                expert_status
         FROM events
-        WHERE raw_text IS NOT NULL
-          AND (summary IS NULL OR category IS NULL)
+        WHERE llm_processed = FALSE
+          AND raw_text IS NOT NULL
           AND (expert_status IS NULL OR expert_status <> 'rejected')
         ORDER BY id
     """
@@ -476,6 +483,16 @@ def enrich_with_llm(limit: int | None = None):
         rows = conn.execute(text(sql), params).mappings().all()
 
     print(f"Найдено {len(rows)} событий для LLM-обработки.")
+
+    # llm_processed ставим здесь же (standalone-запуск, как в pipeline);
+    # при mark_processed=False закрывает очередь src.llm_queue после
+    # llm_event_type/llm_genre.
+    marker_set = (
+        "llm_processed = TRUE, llm_processed_at = CURRENT_TIMESTAMP"
+        if mark_processed
+        else "llm_processed_at = CURRENT_TIMESTAMP"
+    )
+    processed_ids: list[int] = []
 
 
     for row in rows:
@@ -538,11 +555,12 @@ def enrich_with_llm(limit: int | None = None):
             else:
                 print(f"Модель определила ID {event_id} как мусор (не выставка) -> rejected.")
                 with engine.begin() as conn:
-                    result = conn.execute(text("""
+                    result = conn.execute(text(f"""
                         UPDATE events
                         SET content_type = :content_type,
                             is_single_event = :is_single_event,
-                            expert_status = 'rejected'
+                            expert_status = 'rejected',
+                            {marker_set}
                         WHERE id = :id
                           AND (expert_status IS NULL OR expert_status = '')
                     """), {
@@ -554,10 +572,11 @@ def enrich_with_llm(limit: int | None = None):
                     print("  Помечено: expert_status='rejected'.")
                 else:
                     with engine.begin() as conn:
-                        conn.execute(text("""
+                        conn.execute(text(f"""
                             UPDATE events
                             SET content_type = :content_type,
-                                is_single_event = :is_single_event
+                                is_single_event = :is_single_event,
+                                {marker_set}
                             WHERE id = :id
                         """), {
                             "id": event_id,
@@ -580,7 +599,7 @@ def enrich_with_llm(limit: int | None = None):
 
         # Обновляем базу
         with engine.begin() as conn:
-            conn.execute(text("""
+            conn.execute(text(f"""
                         UPDATE events 
                         SET title = :title,
                             start_date = :start_date,
@@ -590,9 +609,12 @@ def enrich_with_llm(limit: int | None = None):
                             summary = :summary,
                             category = :category,
                             content_type = :content_type,
-                            is_single_event = :is_single_event
+                            is_single_event = :is_single_event,
+                            embedding_source = NULL,
+                            {marker_set}
                         WHERE id = :id
                     """), params)
+        processed_ids.append(int(event_id))
         print(
             "  final: "
             f"title={params['title']!r} "
@@ -604,6 +626,7 @@ def enrich_with_llm(limit: int | None = None):
         print(f"✅ Обновлено ID {event_id}: {extracted.get('start_date')} - {extracted.get('end_date')}")
 
     print("LLM-обогащение завершено!")
+    return processed_ids
 
 
 if __name__ == "__main__":

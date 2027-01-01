@@ -1,4 +1,4 @@
-﻿# Локальный запуск LLM/vision-шагов (image_dates + llm_enricher) на ПК,
+﻿# Локальный запуск LLM/vision-шагов (image_dates + llm_queue) на ПК,
 # с доступом к БД VPS через SSH-туннель и к локальной Ollama.
 #
 # Что делает скрипт:
@@ -7,7 +7,8 @@
 #   3. Выставляет окружение: POSTGRES_HOST=127.0.0.1, POSTGRES_PORT=5433,
 #      OLLAMA_HOST, ENABLE_LLM=true; проверяет доступность Ollama и моделей.
 #   4. Показывает статистику очереди (llm_pending, no_embedding, raw_embedding, ...).
-#   5. Запускает image_dates --pool-only, llm_enricher <модель>, опционально
+#   5. Запускает image_dates --pool-only, llm_queue <модель> (enricher +
+#      llm_event_type + llm_genre), опционально
 #      generate_embeddings (флаг -WithEmbeddings).
 #   6. Пишет лог в logs/llm_local_YYYYMMDD_HHMMSS.log и итог (сколько обогащено).
 #
@@ -285,7 +286,7 @@ SELECT
     count(*) FILTER (WHERE embedding_source = 'raw'
                      AND (expert_status IS NULL OR expert_status <> 'rejected')) AS raw_embedding,
     count(*) FILTER (WHERE summary IS NOT NULL AND category IS NOT NULL) AS llm_done,
-    count(*) FILTER (WHERE (summary IS NULL OR category IS NULL)
+    count(*) FILTER (WHERE llm_processed = FALSE
                      AND raw_text IS NOT NULL
                      AND (expert_status IS NULL OR expert_status <> 'rejected')) AS llm_pending,
     count(*) FILTER (WHERE (summary IS NULL OR category IS NULL)
@@ -462,14 +463,14 @@ try {
         }
 
         if ($runLlm) {
-            $llmArgs = @("-m", "src.llm_enricher")
+            $llmArgs = @("-m", "src.llm_queue")
             if ($LlmLimit -gt 0) { $llmArgs += @("--limit", "$LlmLimit") }
             $llmArgs += $Model
             $llmLimitLabel = if ($LlmLimit -gt 0) { "$LlmLimit" } else { "без лимита" }
-            Invoke-PythonStep -Title "llm_enricher ($Model, лимит: $llmLimitLabel)" -Arguments $llmArgs
+            Invoke-PythonStep -Title "llm_queue (enricher + llm_event_type + llm_genre; $Model, лимит: $llmLimitLabel)" -Arguments $llmArgs
         }
         elseif ($SkipLlm -and (-not $DryRun)) {
-            Write-Log "llm_enricher пропущен (-SkipLlm)."
+            Write-Log "llm_queue пропущен (-SkipLlm)."
         }
 
         if ($runEmbeddings) {

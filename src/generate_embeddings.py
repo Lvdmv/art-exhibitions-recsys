@@ -30,6 +30,13 @@ def ensure_embedding_source_column():
             END
             WHERE embedding IS NOT NULL
               AND embedding_source IS NULL
+              -- Строки с LLM-полями пересоберёт generate() и впишет
+              -- источник вместе с вектором. Без этого условия backfill
+              -- проставил бы 'llm' до SELECT и скрыл бы строку от
+              -- пересборки: llm_enricher сбрасывает embedding_source в
+              -- NULL именно чтобы вектор пересчитался после перезаписи.
+              AND summary IS NULL
+              AND category IS NULL
         """))
 
 
