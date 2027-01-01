@@ -49,7 +49,8 @@ from src.ranking.serving import (
     _is_llm_garbage,
     _quoted_titles,
     _source_group_key,
-    _titles_fuzzy_match,
+    _title_tokens,
+    _token_set_ratio,
     _venue_keys,
     _venues_match,
     classify_event_type,
@@ -87,6 +88,20 @@ _BUCKET_TIER = {
     FEED_BUCKET_LIKED: 1,
     FEED_BUCKET_SKIPPED: 2,
 }
+
+# Взвешенный скор «одна ли это выставка» вместо бинарного гейта площадки.
+# Компоненты: название (0..1), художник (0/1), пересечение дат (0/1),
+# площадка (0/1), город (0/1). Веса и порог подобраны по симуляции на
+# актуальном пуле: при них схлопывается ровно пара «галерея/агрегатор»
+# (Войцеховский), а повышение веса названия даёт ложные дубли.
+_DEDUPE_WEIGHTS = {
+    "title": 0.60,
+    "artists": 0.20,
+    "dates": 0.10,
+    "venue": 0.10,
+    "city": 0.05,
+}
+_DEDUPE_THRESHOLD = 0.75
 
 
 def _sql_quote(value) -> str:
@@ -340,18 +355,77 @@ def _dedupe_referenced_posts_excluding(
     return result
 
 
-def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
-    """Схлопывает дубли одной выставки в одной галерее.
+def _title_similarity(left, right) -> float:
+    """0..1: насколько названия — одно и то же (нормализация + token_set).
 
-    Правило: пересекаются даты и выполняется хотя бы одно из условий:
-      * общая площадка (venue из адреса/названия галереи, в т.ч. разные
-        source_id/группы вроде art_exhibitions_spb и colorslifegallery);
-      * та же группа источника (если venue не извлечь).
-    При этом заголовки должны совпадать по имени художника или fuzzy
-    (token_set_ratio >= 86 после снятия префикса «Открывая новые имена»).
-    Оставляем событие с приоритетом serving._duplicate_priority
-    (сайт, наличие end_date, свежесть). Вся группа дублей скрывается,
-    если какой-то её участник скрыт/в exclude.
+    Повторяет логику serving._titles_fuzzy_match, но возвращает
+    непрерывную оценку для взвешенного скора (порог 86 не меняется и
+    остаётся только у _titles_fuzzy_match).
+    """
+    norm_left, norm_right = normalize_title(left), normalize_title(right)
+    if norm_left and norm_right and (
+        norm_left == norm_right
+        or (
+            min(len(norm_left), len(norm_right)) >= 8
+            and (norm_left in norm_right or norm_right in norm_left)
+        )
+    ):
+        return 1.0
+    left_tokens, right_tokens = _title_tokens(left), _title_tokens(right)
+    shared = left_tokens & right_tokens
+    if not shared:
+        return 0.0
+    if len(shared) < 2 and max(len(tok) for tok in shared) < 5:
+        return 0.0
+    return _token_set_ratio(left, right) / 100.0
+
+
+def _pair_duplicate_score(event, artists, cluster, venue_keys, group_key):
+    """Вес «одна и та же выставка» для пары (event, cluster[4]).
+
+    cluster = [venue_keys, group_key, artists, date_range, event, hidden].
+    Возвращает None, если пара запрещена защитой от ложных: название без
+    художника И без общей площадки считается дублем только при точном
+    названии и том же городе («Рождественская» в разных городах/галереях
+    не схлопывается).
+    """
+    other = cluster[4]
+    title_score = _title_similarity(event.get("title"), other.get("title"))
+    artists_match = bool(artists and cluster[2] and artists & cluster[2])
+    venue_match = (
+        bool(venue_keys)
+        and bool(cluster[0])
+        and _venues_match(venue_keys, cluster[0])
+    ) or group_key == cluster[1]
+    city_match = str(event.get("city") or "") == str(other.get("city") or "")
+    if not artists_match and not venue_match and not (
+        city_match and title_score >= 1.0
+    ):
+        return None
+    return (
+        _DEDUPE_WEIGHTS["title"] * title_score
+        + _DEDUPE_WEIGHTS["artists"] * (1.0 if artists_match else 0.0)
+        + _DEDUPE_WEIGHTS["dates"]
+        + _DEDUPE_WEIGHTS["venue"] * (1.0 if venue_match else 0.0)
+        + _DEDUPE_WEIGHTS["city"] * (1.0 if city_match else 0.0)
+    )
+
+
+def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
+    """Схлопывает дубли одной выставки (в т.ч. галерея + агрегатор).
+
+    Правило: пересекаются даты и взвешенный скор совпадения не меньше
+    _DEDUPE_THRESHOLD. Скор складывается из названия (_title_similarity),
+    художника, пересечения дат, общей площадки (venue из адреса/названия
+    галереи, в т.ч. разные source_id/группы вроде art_exhibitions_spb и
+    molbertgallery2010) и города. Бинарного гейта площадки больше нет:
+    название/художник/даты могут дать дубль и без общей площадки, а
+    площадка лишь добавляет вес. Защита от ложных: название без
+    художника и без общей площадки — дубль только при точном названии и
+    том же городе.
+    Оставляем событие с приоритетом serving._duplicate_priority (галерея
+    важнее агрегатора, сайт, наличие end_date, свежесть). Вся группа
+    дублей скрывается, если какой-то её участник скрыт/в exclude.
     """
     exclude_ids = exclude_ids or set()
     ordered = sorted(events, key=_duplicate_priority, reverse=True)
@@ -368,9 +442,7 @@ def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
         matched = None
         if date_range is not None:
             for cluster in kept:
-                other_venues, other_group, other_artists, other_range = (
-                    cluster[0], cluster[1], cluster[2], cluster[3]
-                )
+                other_range = cluster[3]
                 if other_range is None:
                     continue
                 if not (
@@ -378,18 +450,10 @@ def dedupe_same_artist(events, exclude_ids: set[int] | None = None):
                     and other_range[0] <= date_range[1]
                 ):
                     continue
-                same_place = _venues_match(venue_keys, other_venues) or (
-                    group_key == other_group
+                score = _pair_duplicate_score(
+                    event, artists, cluster, venue_keys, group_key
                 )
-                if not same_place:
-                    continue
-                same_title = bool(
-                    (artists and other_artists and artists & other_artists)
-                    or _titles_fuzzy_match(
-                        event.get("title"), cluster[4].get("title")
-                    )
-                )
-                if same_title:
+                if score is not None and score >= _DEDUPE_THRESHOLD:
                     matched = cluster
                     break
         if matched is not None:

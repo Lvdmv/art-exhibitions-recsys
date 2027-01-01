@@ -35,6 +35,12 @@ VK_DOMAIN_TO_SOURCE = {
 # {"domain": "vk_group_slug", "display_name": "VK Group Name"}
 VK_GROUPS = []
 
+# Сообщества-агрегаторы: перепостят чужие афиши. В дедупликации дубль от
+# галереи важнее перепоста агрегатора (serving._is_aggregator /
+# _duplicate_priority). Базовый список задан в коде (art_exhibitions_spb);
+# эта константа его РАСШИРЯЕТ. Пример: {"art_exhibitions_spb"}
+AGGREGATOR_VK_DOMAINS = set()
+
 # Город VK-сообщества: fallback для city IS NULL.
 # Заполни локально: {"domain": "Санкт-Петербург" | "Москва"}
 VK_GROUP_CITIES = {}

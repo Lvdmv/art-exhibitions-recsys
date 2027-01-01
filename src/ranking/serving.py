@@ -11,12 +11,21 @@ from datetime import date, datetime, time
 from difflib import SequenceMatcher
 from typing import Optional, Sequence
 
+import galleries_config
 from galleries_config import (
     SOURCE_NAMES,
     VK_DOMAIN_TO_SOURCE,
     VK_GROUP_NAMES,
 )
 from src.ranking.retrieval import effective_end_date, retrieve_candidates
+
+# Домены VK-сообществ-агрегаторов: дубль от галереи важнее перепоста
+# агрегатора (см. _is_aggregator / _duplicate_priority). Базовый список
+# задан в коде; galleries_config.py (не в git) может его расширить через
+# AGGREGATOR_VK_DOMAINS, поэтому его отсутствие не ломает импорт.
+AGGREGATOR_VK_DOMAINS = {"art_exhibitions_spb"} | set(
+    getattr(galleries_config, "AGGREGATOR_VK_DOMAINS", ())
+)
 
 _TITLE_NOISE_RE = re.compile(r"[^0-9a-zа-я]+")
 # Префикс конкурса «Открывая новые имена-2026.» не отличает одну выставку
@@ -665,9 +674,27 @@ def feed_content_filter_reason(event) -> Optional[str]:
     return None
 
 
+def _is_aggregator(event) -> bool:
+    """VK-сообщество-агрегатор (перепостит чужие афиши), а не галерея.
+
+    Домен берём из source_id («<domain>:<post_id>»); не-VK события и
+    неизвестные домены агрегаторами не считаются.
+    """
+    if (event.get("source") or "") != "vk":
+        return False
+    domain = (event.get("source_id") or "").split(":", 1)[0].strip().lower()
+    return domain in AGGREGATOR_VK_DOMAINS
+
+
 def _duplicate_priority(event) -> tuple:
-    """Какой из дублей оставить: сайт важнее VK, затем дата конца и свежесть."""
+    """Какой из дублей оставить.
+
+    Галерея важнее агрегатора, сайт важнее VK, затем дата конца и
+    свежесть. Для пары «галерея vs агрегатор» выживает галерея
+    (первоисточник), а не более свежий перепост агрегатора.
+    """
     return (
+        (not _is_aggregator(event)),
         (event.get("source") or "") != "vk",
         event.get("end_date") is not None,
         str(event.get("start_date") or ""),
