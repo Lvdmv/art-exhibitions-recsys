@@ -53,6 +53,7 @@ from src.ranking.serving import (
     _venue_keys,
     _venues_match,
     classify_event_type,
+    feed_content_filter_reason,
     gallery_name,
     normalize_genre,
     normalize_title,
@@ -893,6 +894,35 @@ def _annotate_and_filter_event_types(events):
     return result
 
 
+def _new_filter_stats() -> dict[str, int]:
+    return {
+        "excluded_by_content_type": 0,
+        "excluded_by_is_single_event": 0,
+        "excluded_by_safety_net": 0,
+        "excluded_by_other_limit_none": 0,
+    }
+
+
+def _filter_feed_content(
+    events,
+    filter_stats: dict[str, int] | None = None,
+):
+    """Оставляет в ленте только одиночные event-посты.
+
+    Жёстко исключает content_type <> 'event', is_single_event=false и
+    старые NULL по safety-net паттернам; считает причины в filter_stats.
+    """
+    result = []
+    for event in events:
+        reason = feed_content_filter_reason(event)
+        if reason is not None:
+            if filter_stats is not None:
+                filter_stats[reason] = filter_stats.get(reason, 0) + 1
+            continue
+        result.append(event)
+    return result
+
+
 def _demote_non_exhibition(events: list[dict]) -> list[dict]:
     """Стабильно опускает не-выставочные события в конец выдачи."""
     regular = [
@@ -932,6 +962,7 @@ def _fetch_candidates(
     exclude_ids: set[int],
     city: str,
     expert_id: int = EXPERT_USER_ID,
+    filter_stats: dict[str, int] | None = None,
 ):
     if text_profile is not None or image_profile is not None:
         mode = "content_based"
@@ -966,6 +997,7 @@ def _fetch_candidates(
                e.source, e.source_id, e.raw_text, e.published_at,
                e.image_start_date, e.image_end_date, e.image_dates_text,
                e.llm_event_type, e.llm_genre,
+               e.content_type, e.is_single_event,
                {similarity} AS similarity,
                COALESCE(pop.likes, 0) AS expert_likes
         FROM events e
@@ -1000,6 +1032,7 @@ def _fetch_candidates(
             for row in conn.execute(sql, params).mappings().all()
         ]
 
+    events = _filter_feed_content(events, filter_stats)
     events = [
         event
         for event in events
@@ -1114,6 +1147,7 @@ def _merge_collaborative_candidates(
     user_id: int,
     exclude_ids: set[int],
     city: str,
+    filter_stats: dict[str, int] | None = None,
 ) -> list[dict]:
     """Добавляет collaborative-кандидатов к content-based пулу (за флагом).
 
@@ -1153,6 +1187,7 @@ def _merge_collaborative_candidates(
                    e.source, e.source_id, e.raw_text, e.published_at,
                    e.image_start_date, e.image_end_date, e.image_dates_text,
                    e.llm_event_type, e.llm_genre,
+                   e.content_type, e.is_single_event,
                    NULL::double precision AS similarity,
                    0 AS expert_likes
             FROM events e
@@ -1178,6 +1213,7 @@ def _merge_collaborative_candidates(
                 for row in conn.execute(sql, params).mappings().all()
             ]
         extra = []
+        rows = _filter_feed_content(rows, filter_stats)
         for row in rows:
             if _is_llm_garbage(row) or not _is_dated_vk_post(row):
                 continue
@@ -1252,14 +1288,22 @@ def get_feed(
         text_profile = None
         image_profile = None
 
+    filter_stats = _new_filter_stats()
     mode, events = _fetch_candidates(
         user_id,
         text_profile,
         image_profile,
         exclude,
         city=city,
+        filter_stats=filter_stats,
     )
-    events = _merge_collaborative_candidates(events, user_id, exclude, city)
+    events = _merge_collaborative_candidates(
+        events,
+        user_id,
+        exclude,
+        city,
+        filter_stats=filter_stats,
+    )
     _annotate_expert_skip_penalty(events)
     events = rank_candidates(
         events,
@@ -1315,9 +1359,30 @@ def get_feed(
     events = active_events
 
     if limit is None:
+        # Вариант 1: при листании всего пула не отдаём хвост «другое».
+        before_other = len(events)
+        events = [
+            event
+            for event in events
+            if event.get("event_type") != OTHER_EVENT_TYPE
+        ]
+        filter_stats["excluded_by_other_limit_none"] += (
+            before_other - len(events)
+        )
         top_events = events
     else:
         top_events = events[: max(int(limit), 0)]
+    if any(filter_stats.values()):
+        print(
+            "feed: исключено — content_type!=event: "
+            f"{filter_stats['excluded_by_content_type']}, "
+            "is_single_event=false: "
+            f"{filter_stats['excluded_by_is_single_event']}, "
+            f"safety-net(NULL): {filter_stats['excluded_by_safety_net']}, "
+            "«другое» при limit=None: "
+            f"{filter_stats['excluded_by_other_limit_none']}",
+            flush=True,
+        )
     for event in top_events:
         event["explain"] = _build_explanation(
             event,
@@ -1333,6 +1398,7 @@ def get_feed(
         "mode": mode,
         "events": top_events,
         "total_candidates": len(events),
+        "filter_stats": filter_stats,
     }
 
 

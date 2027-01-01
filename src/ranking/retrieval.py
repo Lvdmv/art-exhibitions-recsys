@@ -73,6 +73,7 @@ def _build_pool_sql(with_limit: bool) -> str:
            start_date, end_date, image_url, source, source_id,
            raw_text, published_at, image_start_date, image_end_date,
            image_dates_text, llm_event_type, llm_genre,
+           content_type, is_single_event,
            COALESCE(end_date, start_date + {ASSUMED_DURATION_SQL}) AS effective_end_date
     FROM events
     WHERE (

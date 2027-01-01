@@ -619,6 +619,52 @@ def _is_llm_garbage(event) -> bool:
     return False
 
 
+# Safety-net для старых строк с content_type IS NULL: если LLM-классификация
+# ещё не проставлена, отсекаем по характерным паттернам дайджестов, новостей,
+# промо и служебных постов.
+FEED_SAFETY_NET_RE = re.compile(
+    r"дайджест|#?ang_digest|\bdigest\b|подборк|"
+    r"что\s+посмотреть|что\s+будет[^.\n]{0,80}недел|"
+    r"планы\s+на\s+выходные|куда\s+сходить|"
+    r"новостн|анонс\w*\s+недел|\bитог\w*|\bобзор\w*|"
+    r"режим\s+работы|карт[аы]\s*[«\"“„']?\s*гост|"
+    r"молодежн\w*\s+билет|подписк|пушкинск\w*\s+карт|"
+    r"open[\s_-]?call|опен[\s_-]?колл",
+    re.IGNORECASE,
+)
+
+
+def feed_content_filter_reason(event) -> Optional[str]:
+    """Причина исключения события из ленты по content_type/смыслу.
+
+    Жёстко исключаем:
+      * content_type IS NOT NULL AND content_type <> 'event';
+      * is_single_event = false;
+      * при content_type IS NULL — safety-net по title + raw_text.
+    Возвращает ключ счётчика или None, если событие допустимо.
+    """
+    raw_content_type = event.get("content_type")
+    content_type = (
+        str(raw_content_type).strip().lower()
+        if raw_content_type is not None
+        else ""
+    )
+    if content_type and content_type != "event":
+        return "excluded_by_content_type"
+    if event.get("is_single_event") is False:
+        return "excluded_by_is_single_event"
+    if not content_type:
+        text_value = " ".join(
+            f"{event.get('title') or ''}\n{event.get('raw_text') or ''}"
+            .lower()
+            .replace("ё", "е")
+            .split()
+        )
+        if FEED_SAFETY_NET_RE.search(text_value):
+            return "excluded_by_safety_net"
+    return None
+
+
 def _duplicate_priority(event) -> tuple:
     """Какой из дублей оставить: сайт важнее VK, затем дата конца и свежесть."""
     return (
@@ -762,6 +808,13 @@ def get_actual_events(limit: Optional[int] = None, today: Optional[date] = None)
         event
         for event in events
         if not _is_llm_garbage(event) and _is_dated_vk_post(event)
+    ]
+    # В ленту — только одиночные события (content_type='event',
+    # is_single_event=true); старые NULL отсекаются safety-net'ом.
+    events = [
+        event
+        for event in events
+        if feed_content_filter_reason(event) is None
     ]
     # Тип события (LLM из БД, иначе эвристика): open call/ярмарки/акции
     # не отдаём в serving. Остальные не-выставочные понижаются в feed.
