@@ -186,6 +186,9 @@ cd airflow
 docker compose --env-file ../.env up -d --build
 ```
 
+- DAG `art_exhibitions_pipeline` (`0 3 * * *`) — ежедневный пайплайн.
+- DAG `audit_weekly` (`0 9 * * 1`, понедельник 9:00) — read-only аудит контент-фильтра: `python scripts/audit_weekly.py`; отчёт в stdout и `logs/audit_weekly_YYYYMMDD.json` (exit code 1 при FAIL).
+
 ## 📊 Roadmap
 
 - [x] Инкрементальный парсинг VK и сайтов галерей, включая detail-страницы.
