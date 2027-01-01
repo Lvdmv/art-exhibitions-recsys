@@ -4,7 +4,7 @@ import json
 import re
 from sqlalchemy import text
 from src.database.db import engine
-from datetime import datetime
+from datetime import date, datetime
 import config
 from src.utils import is_date_confirmed, validate_dates
 
@@ -210,34 +210,82 @@ def build_image_hint(row):
     return "; ".join(parts)
 
 
+def _as_plain_date(value):
+    """Приводит значение даты/времени к datetime.date (или None)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.fromisoformat(str(value).strip()).date()
+    except ValueError:
+        return None
+
+
+def _is_placeholder_start(existing_value, reference_date):
+    """Существующий start_date — «плейсхолдер» (нет реальной даты начала)?
+
+    Плейсхолдер — это пустое значение или дата, совпадающая с датой
+    публикации (парсер/LLM подставили published_at, когда настоящей даты
+    начала в источнике не было; см. класс «start_date = published_at»).
+    Только такой start_date разрешено перезаписывать датой от LLM.
+    """
+    if existing_value is None:
+        return True
+    existing = _as_plain_date(existing_value)
+    if existing is None:
+        return True
+    reference = _as_plain_date(reference_date)
+    return reference is not None and existing == reference
+
+
 def build_update_params(row, extracted):
-    """Готовит безопасные поля UPDATE, не затирая существующие данные."""
+    """Готовит безопасные поля UPDATE.
+
+    Для полей, которые LLM заполняет содержательно (title, summary,
+    category, address, city, content_type/is_single_event), значение LLM —
+    источник истины: оно используется, если модель его вернула
+    (не NULL/uncertain), иначе сохраняется существующее (см.
+    classification_params и обработку title/summary/category ниже).
+
+    Для start_date источник истины — тоже LLM, но с защитой: дата от LLM
+    должна быть подтверждена текстом/афишей (is_date_confirmed) и
+    перезаписывает существующее значение только если оно «плейсхолдер»
+    (пустое или равное дате публикации). Реальную дату начала (сайт-парсер,
+    прошлый прогон LLM/vision) не трогаем — она надёжнее текстовой догадки.
+    """
     reference_date = row.get("published_at") or row.get("created_at")
-    start_val = row.get("start_date")
-    if start_val is None:
-        start_val = row.get("image_start_date")
-    start_from_llm = False
-    if start_val is None:
-        start_val = parse_date(extracted.get("start_date"))
-        start_from_llm = start_val is not None
-    if (
-        start_from_llm
-        and start_val is not None
-        and not is_date_confirmed(
-            row.get("raw_text"),
-            start_val,
-            reference_date=reference_date,
-            image_date=row.get("image_start_date"),
-        )
+    existing_start = row.get("start_date") or row.get("image_start_date")
+    raw_llm_start = parse_date(extracted.get("start_date"))
+    llm_start = raw_llm_start
+    if llm_start is not None and not is_date_confirmed(
+        row.get("raw_text"),
+        llm_start,
+        reference_date=reference_date,
+        image_date=row.get("image_start_date"),
     ):
         # LLM могла подставить дату из reference_date (даты публикации/
-        # импорта), если в тексте/на афише дат нет. Не сохраняем
-        # неподтверждённую текстом/афишей дату начала.
-        print(
-            f"  WARNING: ID {row.get('id')}: неподтверждённый start_date "
-            f"{start_val} от LLM сброшен в NULL"
-        )
-        start_val = None
+        # импорта), если в тексте/на афише дат нет: такую дату не используем.
+        llm_start = None
+
+    placeholder = _is_placeholder_start(existing_start, reference_date)
+    if llm_start is not None and placeholder:
+        # LLM — источник истины для начала: перезаписываем плейсхолдер.
+        if _as_plain_date(existing_start) != llm_start:
+            print(
+                f"  start_date: ID {row.get('id')}: LLM {llm_start} "
+                f"перезаписывает {existing_start}"
+            )
+        start_val = llm_start
+    else:
+        if raw_llm_start is not None and llm_start is None and placeholder:
+            print(
+                f"  WARNING: ID {row.get('id')}: неподтверждённый start_date "
+                f"{raw_llm_start} от LLM не используется"
+            )
+        start_val = existing_start
     end_val = row.get("end_date")
     end_from_llm = False
     if end_val is None:
