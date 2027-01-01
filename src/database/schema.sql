@@ -62,13 +62,14 @@ CREATE TABLE IF NOT EXISTS events (
         llm_status IS NULL OR llm_status IN ('like', 'skip', 'uncertain')
     ),
     -- тип события от локальной LLM (Qwen), отдельно от эвристики в коде:
-    -- выставка/ярмарка/open_call/лекция/концерт/мастер-класс/фестиваль/другое
+    -- выставка/ярмарка/open_call/акция/лекция/концерт/мастер-класс/
+    -- фестиваль/digest/news/promo/другое
     llm_event_type    VARCHAR(30),
     llm_event_type_at TIMESTAMP,
     CONSTRAINT events_llm_event_type_check CHECK (
         llm_event_type IS NULL OR llm_event_type IN (
-            'выставка', 'ярмарка', 'open_call', 'лекция', 'концерт',
-            'мастер-класс', 'фестиваль', 'другое'
+            'выставка', 'ярмарка', 'open_call', 'акция', 'лекция', 'концерт',
+            'мастер-класс', 'фестиваль', 'digest', 'news', 'promo', 'другое'
         )
     ),
     -- жанр события от локальной LLM (Qwen), отдельно от category:
@@ -106,15 +107,18 @@ ALTER TABLE events ADD COLUMN IF NOT EXISTS is_single_event BOOLEAN;
 
 DO $$
 BEGIN
+    -- Обновляем старый CHECK (без digest/news/promo/акция) до расширенного.
     IF NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conname = 'events_llm_event_type_check'
           AND conrelid = 'events'::regclass
+          AND pg_get_constraintdef(oid) LIKE '%digest%'
     ) THEN
+        ALTER TABLE events DROP CONSTRAINT IF EXISTS events_llm_event_type_check;
         ALTER TABLE events ADD CONSTRAINT events_llm_event_type_check
             CHECK (llm_event_type IS NULL OR llm_event_type IN (
-                'выставка', 'ярмарка', 'open_call', 'лекция', 'концерт',
-                'мастер-класс', 'фестиваль', 'другое'
+                'выставка', 'ярмарка', 'open_call', 'акция', 'лекция', 'концерт',
+                'мастер-класс', 'фестиваль', 'digest', 'news', 'promo', 'другое'
             ));
     END IF;
 END $$;

@@ -133,7 +133,44 @@ _EVENT_TYPE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     (
         "акция",
         re.compile(
-            r"\bакция\b|скидк|пушкинск(?:ой|ая|ую)\s+карт",
+            r"\bакци[яию]\b|скидк|пушкинск\w*\s+карт",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "digest",
+        re.compile(
+            r"дайджест|#?ang_digest|\bdigest\b|"
+            r"подборк\w*\s+(?:проектов|событий|выставок|мероприятий|"
+            r"новост|интересн|мест|идей)|"
+            r"новостн\w*\s+подборк|подборк\w*\s+новост|"
+            r"что\s+посмотреть|куда\s+сходить|"
+            r"что\s+будет.{0,60}(?:недел|выходн)|"
+            r"планы\s+на\s+выходные|"
+            r"афиша\s+(?:на\s+)?(?:недел|выходн)|"
+            r"расписание\s+на\s+(?:ближайш|недел)|"
+            r"анонс\s+недели|вспоминаем\s+выставочн",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "news",
+        re.compile(
+            r"\bновост|\bновость\b|подведени\w*\s+итог|подводим\s+итоги|"
+            r"\bитоги\b|фотоотч[её]т|"
+            r"состоял(?:ось|ся|ась)|отпраздновал|\bпрошл[аио]\b|\bпрошел\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "promo",
+        re.compile(
+            r"\bпромо\b|\bрозыгрыш|\bразыгр\w*|промокод|\bкупон\b|"
+            r"пушкинск\w*\s+карт|молод[её]жн\w*\s+билет|"
+            r"карт[аы]\s*[«\"']?гост|"
+            r"\bподписк|подарочн\w*\s+(?:билет|сертификат)|"
+            r"специальное\s+предложение|спецпредложен|"
+            r"\bлотере[яи]",
             re.IGNORECASE,
         ),
     ),
@@ -164,7 +201,9 @@ _EVENT_TYPE_PATTERNS: tuple[tuple[str, re.Pattern], ...] = (
     ("экскурсия", re.compile(r"экскурси", re.IGNORECASE)),
 )
 
-_HARD_NON_EXHIBITION_TYPES = frozenset({"open_call", "ярмарка", "акция"})
+_HARD_NON_EXHIBITION_TYPES = frozenset(
+    {"open_call", "ярмарка", "акция", "digest", "news", "promo"}
+)
 _SOFT_NON_EXHIBITION_TYPES = frozenset(
     {
         "фестиваль",
@@ -192,10 +231,14 @@ LLM_EVENT_TYPE_LABELS = (
     "выставка",
     "ярмарка",
     "open_call",
+    "акция",
     "лекция",
     "концерт",
     "мастер-класс",
     "фестиваль",
+    "digest",
+    "news",
+    "promo",
     "другое",
 )
 
@@ -217,6 +260,15 @@ _LLM_EVENT_TYPE_ALIASES = {
     "опен колл": "open_call",
     "опенколл": "open_call",
     "open_call/грант": "open_call",
+    "акция": "акция",
+    "акции": "акция",
+    "digest": "digest",
+    "дайджест": "digest",
+    "news": "news",
+    "новость": "news",
+    "новости": "news",
+    "promo": "promo",
+    "промо": "promo",
     "лекция": "лекция",
     "лекции": "лекция",
     "lecture": "лекция",
@@ -247,32 +299,40 @@ def normalize_event_type(value) -> str | None:
 def classify_event_type(event) -> str:
     """Тип события: приоритет у метки LLM из БД (events.llm_event_type).
 
-    Если llm_event_type заполнен и валиден — возвращается он (явная
-    «выставка» приоритетна, open_call/ярмарка исключаются, остальные
-    не-выставочные понижаются в feed). Пока метка LLM не заполнена, работает
-    эвристика-fallback по заголовку и summary.
-
-    Эвристика: явные open call / ярмарка / акция (в заголовке или summary)
-    побеждают; затем не-выставочный тип из заголовка (если в заголовке нет
-    «выставка/экспозиция»); затем явная выставка в заголовке/summary; затем
-    не-выставочный тип из summary; иначе «другое». raw_text намеренно не
-    используется: в постах о выставках часто упоминаются лекции и ярмарки
-    вскользь.
+    Если llm_event_type заполнен и валиден и это не «другое» — возвращается
+    он (явная «выставка» приоритетна, open_call/ярмарка/акция/digest/news/promo
+    исключаются, остальные не-выставочные понижаются в feed). Для
+    llm_event_type='другое' и для незаполненной метки работают hard-маркеры
+    по title + summary + raw_text; fallback-эвристика также смотрит raw_text.
     """
     llm_type = normalize_event_type(event.get("llm_event_type"))
-    if llm_type:
-        return llm_type
-
     title = str(event.get("title") or "")
     summary = str(event.get("summary") or "")
-    combined = f"{title}\n{summary}"
+    raw_text = str(event.get("raw_text") or "")
+    title_summary = f"{title}\n{summary}"
+    combined = f"{title}\n{summary}\n{raw_text}"
 
-    for event_type, pattern in _EVENT_TYPE_PATTERNS:
-        if (
-            event_type in _HARD_NON_EXHIBITION_TYPES
-            and pattern.search(combined)
-        ):
-            return event_type
+    def _find_hard(text_value: str) -> str | None:
+        for event_type, pattern in _EVENT_TYPE_PATTERNS:
+            if (
+                event_type in _HARD_NON_EXHIBITION_TYPES
+                and pattern.search(text_value)
+            ):
+                return event_type
+        return None
+
+    if llm_type and llm_type != OTHER_EVENT_TYPE:
+        return llm_type
+
+    hard_type = _find_hard(title_summary)
+    if hard_type:
+        return hard_type
+
+    if llm_type == OTHER_EVENT_TYPE:
+        hard_type = _find_hard(combined)
+        if hard_type:
+            return hard_type
+        return llm_type
 
     if not _EXHIBITION_RE.search(title):
         for event_type, pattern in _EVENT_TYPE_PATTERNS:
@@ -285,10 +345,21 @@ def classify_event_type(event) -> str:
     if _EXHIBITION_RE.search(combined):
         return EXHIBITION_EVENT_TYPE
 
+    hard_type = _find_hard(raw_text)
+    if hard_type:
+        return hard_type
+
     for event_type, pattern in _EVENT_TYPE_PATTERNS:
         if (
             event_type in _SOFT_NON_EXHIBITION_TYPES
             and pattern.search(summary)
+        ):
+            return event_type
+
+    for event_type, pattern in _EVENT_TYPE_PATTERNS:
+        if (
+            event_type in _SOFT_NON_EXHIBITION_TYPES
+            and pattern.search(raw_text)
         ):
             return event_type
 

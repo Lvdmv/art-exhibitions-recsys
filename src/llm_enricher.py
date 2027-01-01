@@ -18,6 +18,51 @@ _ALLOWED_CATEGORIES = {
     "Фотография",
     "Другое",
 }
+_ALLOWED_CONTENT_TYPES = {
+    "event",
+    "digest",
+    "news",
+    "promo",
+    "merch",
+    "open_call",
+    "other",
+}
+_CONTENT_TYPE_ALIASES = {
+    "событие": "event",
+    "анонс": "event",
+    "выставка": "event",
+    "дайджест": "digest",
+    "подборка": "digest",
+    "обзор": "digest",
+    "новость": "news",
+    "новости": "news",
+    "промо": "promo",
+    "акция": "promo",
+    "реклама": "promo",
+    "мерч": "merch",
+    "сувениры": "merch",
+    "опен_колл": "open_call",
+    "опенколл": "open_call",
+    "другое": "other",
+    "прочее": "other",
+}
+_UNCERTAIN_TOKENS = {
+    "",
+    "uncertain",
+    "unknown",
+    "none",
+    "null",
+    "nil",
+    "n/a",
+    "na",
+    "не_уверен",
+    "неуверен",
+    "неясно",
+    "неизвестно",
+    "не_определено",
+    "неопределено",
+    "?",
+}
 _LLM_TIMEOUT_SECONDS = 180
 _LLM_NUM_PREDICT = 600
 _LLM_TEXT_MAX_CHARS = 2000
@@ -61,6 +106,79 @@ def clean_summary(value):
     ):
         return None
     return value
+
+
+def _norm_token(value):
+    value = str(value or "").strip().lower().replace("ё", "е")
+    return re.sub(r"[\s_-]+", "_", value)
+
+
+def clean_content_type(value):
+    """Нормализует content_type от LLM; uncertain/NULL/мусор -> None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    token = _norm_token(value)
+    if token in _UNCERTAIN_TOKENS:
+        return None
+    if token in _ALLOWED_CONTENT_TYPES:
+        return token
+    return _CONTENT_TYPE_ALIASES.get(token)
+
+
+def clean_is_single_event(value):
+    """Нормализует is_single_event от LLM; uncertain/NULL/мусор -> None."""
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+        return None
+    token = _norm_token(value)
+    if token in _UNCERTAIN_TOKENS:
+        return None
+    if token in {"true", "да", "yes", "1", "один", "одно", "single"}:
+        return True
+    if token in {
+        "false",
+        "нет",
+        "no",
+        "0",
+        "несколько",
+        "не_одно",
+        "multi",
+        "compilation",
+        "подборка",
+        "дайджест",
+    }:
+        return False
+    return None
+
+
+def classification_params(row, extracted):
+    """Готовит content_type/is_single_event, не затирая поля при uncertain."""
+    llm_content_type = clean_content_type(extracted.get("content_type"))
+    existing_content_type = clean_content_type(row.get("content_type"))
+    content_type = llm_content_type or existing_content_type
+
+    llm_is_single = clean_is_single_event(extracted.get("is_single_event"))
+    existing_is_single = row.get("is_single_event")
+    if not isinstance(existing_is_single, bool):
+        existing_is_single = None
+    is_single_event = (
+        llm_is_single if llm_is_single is not None else existing_is_single
+    )
+    if content_type is not None and content_type != "event":
+        is_single_event = False
+    elif content_type == "event" and is_single_event is None:
+        is_single_event = True
+    return {
+        "content_type": content_type,
+        "is_single_event": is_single_event,
+    }
 
 
 def _format_date(value):
@@ -174,6 +292,7 @@ def build_update_params(row, extracted):
         or clean_llm_text(row.get("city"))
         or "Санкт-Петербург"
     )
+    classification = classification_params(row, extracted)
 
     return {
         "title": title_val,
@@ -183,6 +302,8 @@ def build_update_params(row, extracted):
         "city": city_val,
         "summary": summary_val,
         "category": category_val,
+        "content_type": classification["content_type"],
+        "is_single_event": classification["is_single_event"],
         "id": row["id"],
     }
 
@@ -203,7 +324,7 @@ def extract_with_llm(
     image_hint_block = image_hint or "нет"
     # Промпт (инструкция) для модели
     prompt = f"""
-            Ты — опытный арт-критик и куратор. Твоя задача — проанализировать текст и сделать из него краткую, ёмкую карточку выставки.
+            Ты — опытный арт-критик и куратор. Твоя задача — проанализировать текст поста и вернуть краткую карточку события или классификацию контента.
 
             Если это анонс культурного события (выставка, лекция, концерт, экскурсия, мастер-класс, встреча, перформанс), извлеки:
             1. Краткое описание (summary) — напиши 1-2 предложения, которые объясняют СУТЬ события (о чём оно, какие темы поднимает, какие художники участвуют). НЕ ПЕРЕПИСЫВАЙ текст поста, а СФОРМУЛИРУЙ его кратко. Пиши ТОЛЬКО на русском языке, без английских слов.
@@ -214,6 +335,38 @@ def extract_with_llm(
             6. Адрес (address). Если нет, оставь пустую строку.
             7. Категорию (category) — выбери ОДНО из: "Современное искусство", "Классика", "Декоративно-прикладное", "Фотография", "Другое".
                Не ставь "Современное искусство" для классиков XIX–XX веков, музейных собраний, советской/ленинградской классики, мемориальных/юбилейных выставок и книжной графики классиков — для них выбирай "Классика" (или "Другое", если это лекция/событие, а не выставка). "Современное искусство" — только для актуального современного искусства (живущие/актуальные художники, contemporary art, современные практики).
+            8. content_type — выбери ОДНО из: "event", "digest", "news", "promo", "merch", "open_call", "other".
+               - "event" — анонс или приглашение на ОДНО конкретное событие/выставку (есть даты, место, призыв прийти). Если в рамках одной выставки упомянуты вернисаж, творческая встреча или медиация — это всё равно event.
+               - "digest" — ТОЛЬКО подборка/список/афиша недели/дайджест НЕСКОЛЬКИХ разных выставок или событий (несколько пунктов, площадок, ссылок). Не ставь digest для новости или итогов года.
+               - "news" — новость, репортаж о прошедшем событии («состоялся», «прошло», «отпраздновал»), объявление об открытии/назначении/перестановках, итоги года, юбилей, воспоминание. Новость или итоги года — это news, даже если в тексте упомянуто несколько фактов/событий/выставок. Рассказ об одном проекте/событии — news, а не digest.
+               - "promo" — акция, скидка, розыгрыш, промокод, подписка, абонемент, клубная/подарочная карта (например, «Карта „Гость“»), призыв купить билет или подписаться. Даже если упоминается событие — это promo.
+               - "merch" — мерч, сувениры, свечи, каталог товаров, магазин, товар (пост продаёт или предлагает купить сувенир/товар). Если основная тема поста — выставка или экспонаты, а книга/каталог лишь упомянуты, это event, а не merch.
+               - "open_call" — open call, приём заявок, набор участников, конкурс, грант.
+               - "other" — не событие: режим/график работы, приветствие, знакомство сообщества, поздравление (в том числе новогоднее, даже если далее указан график и имя художника), благодарность, приглашение к партнёрству/коллаборациям, прочее без конкретного события.
+               Если не можешь уверенно определить content_type — верни null.
+            9. is_single_event — true или false:
+               - true — пост описывает ОДНО конкретное событие/выставку/проект (обычно content_type="event"); несколько мероприятий вокруг одной выставки (вернисаж + встреча + медиация) — это true;
+               - false — пост объединяет несколько РАЗНЫХ выставок/событий/площадок, это подборка/дайджест/афиша недели, либо это news/promo/merch/open_call/other.
+               Если не уверен — верни null.
+
+            Приоритетные правила:
+            - Поздравление, приветствие, знакомство сообщества, приглашение к партнёрству или график работы → other, даже если упомянуты выставки, юбилей или имя художника.
+            - Событие уже прошло («состоялось», «прошло», «провела», «отпраздновал») → news, даже если это лекция, выставка или аукцион. Репортаж о прошедшем аукционе/вечере («состоялся», «лот ушёл за...») — news, даже если есть ссылка на пожертвование.
+            - Статья/новость об открытии музея, назначении, итогах года, юбилее или воспоминание → news, даже если упомянута выставка. event — только анонс или приглашение посетить конкретное событие (с датами/местом/призывом прийти). Ссылка на пожертвование или сайт не делает news промо.
+            - Пост под рубрикой «1703: Мир искусства» об одной новости/открытии без списка пунктов → news, false; если внутри несколько независимых новостей с пунктами «➤ ... ➤ ...» — digest, false.
+            - Товар в магазине (свечи, сувениры, каталог) → merch, даже если упомянута выставка; но если основная тема поста — выставка и её экспонаты, это event.
+            - Подборка/афиша/расписание недели из нескольких разных событий или несколько независимых новостей с пунктами «➤ ... ➤ ...» → digest, false. Одиночная новость, репортаж, итоги года или воспоминание о годе → news, false.
+
+            Примеры классификации:
+            - «Приглашаем на вернисаж выставки X 20 марта» → event, true.
+            - «Приглашаем на вернисаж выставки X; также пройдет творческая встреча с автором» → event, true.
+            - «Афиша недели: 5 выставок в Москве и Петербурге» / «Расписание мероприятий на неделю» → digest, false.
+            - «В галерее прошла лекция...» / «2026 год стал для галереи юбилейным» / «Вспоминаем, что произошло за год» / «В Сеуле открылся новый музей» → news, false.
+            - «Благотворительный аукцион состоялся в гостинице; лот ушёл за 800 000 рублей» → news, false.
+            - «Скидка 20% по промокоду» / «Разыгрываем билеты» / «Карта „Гость“ открывает безлимитное посещение» → promo, false.
+            - «Свечи и сувениры к выставке X» → merch, false.
+            - «Приём заявок на конкурс» / «Open call» → open_call, false.
+            - «График работы в праздники» / «Дорогие друзья! С Новым годом!» / «Привет, приглашаем к партнёрству» → other, false.
 
             Проверенные данные с афиши (если есть — используй их как факт, не выдумывай другие):
             {image_hint_block}
@@ -224,8 +377,10 @@ def extract_with_llm(
             - Весь ответ должен быть строго на РУССКОМ языке.
             - В поле "summary" не должно быть повторов названия (title).
             - В поле "title" не должно быть повторов summary.
-            - Считай событием анонс выставки, лекции, концерта, экскурсии, мастер-класса, встречи или перформанса, даже если указана цена билета или перенос времени. Возвращай пустой JSON {{}} только если в тексте нет конкретного события (например, это новость, реклама товара или меню).
-            - Верни ТОЛЬКО валидный JSON, без лишних слов.
+            - Считай событием анонс выставки, лекции, концерта, экскурсии, мастер-класса, встречи или перформанса, даже если указана цена билета или перенос времени.
+            - Если пост не является анонсом события (дайджест, новость, акция, мерч, open_call, другое), всё равно верни JSON с полями content_type и is_single_event, а поля 1-7 оставь пустыми. Возвращай пустой JSON {{}} только если текст пустой или нечитаемый.
+            - Верни ТОЛЬКО валидный JSON вида:
+              {{"content_type": "event|digest|news|promo|merch|open_call|other|null", "is_single_event": true|false|null, "title": "...", "summary": "...", "start_date": "YYYY-MM-DD", "end_date": "YYYY-MM-DD", "city": "...", "address": "...", "category": "..."}}
             - Отвечай ТОЛЬКО на русском.
 
             Текст:
@@ -276,6 +431,16 @@ def has_extracted_event_data(extracted) -> bool:
     return False
 
 
+def has_classification_data(extracted) -> bool:
+    """Есть ли в ответе модели валидные content_type или is_single_event."""
+    if not isinstance(extracted, dict):
+        return False
+    return (
+        clean_content_type(extracted.get("content_type")) is not None
+        or clean_is_single_event(extracted.get("is_single_event")) is not None
+    )
+
+
 def parse_date(date_str):
     if not date_str or not isinstance(date_str, str):
         return None
@@ -293,6 +458,7 @@ def enrich_with_llm(limit: int | None = None):
         SELECT id, source, title, raw_text, published_at, created_at,
                start_date, end_date,
                summary, category, address, city,
+               content_type, is_single_event,
                image_title, image_author,
                image_start_date, image_end_date, image_dates_text,
                expert_status
@@ -345,7 +511,23 @@ def enrich_with_llm(limit: int | None = None):
         # помечаем rejected, чтобы строка не крутилась в очереди LLM вечно
         # (feed/retrieval такие записи уже исключают).
         expert_status = clean_llm_text(row.get("expert_status"))
+        classification_data = has_classification_data(extracted)
         if not has_extracted_event_data(extracted):
+            classification = classification_params(row, extracted)
+            if classification_data:
+                print(
+                    f"  classification: content_type={classification['content_type']!r} "
+                    f"is_single_event={classification['is_single_event']!r}"
+                )
+            if (
+                clean_content_type(extracted.get("content_type")) == "event"
+                and expert_status not in ("liked", "skipped")
+            ):
+                print(
+                    f"Модель назвала ID {event_id} событием, но не вернула "
+                    "summary/title/category/даты -> оставляем в очереди."
+                )
+                continue
             if expert_status in ("liked", "skipped"):
                 # Эксперт уже разметил запись как событие (liked/skipped):
                 # не отклоняем её, а закрываем очередь fallback-полями.
@@ -358,13 +540,30 @@ def enrich_with_llm(limit: int | None = None):
                 with engine.begin() as conn:
                     result = conn.execute(text("""
                         UPDATE events
-                        SET expert_status = 'rejected'
+                        SET content_type = :content_type,
+                            is_single_event = :is_single_event,
+                            expert_status = 'rejected'
                         WHERE id = :id
                           AND (expert_status IS NULL OR expert_status = '')
-                    """), {"id": event_id})
+                    """), {
+                        "id": event_id,
+                        "content_type": classification["content_type"],
+                        "is_single_event": classification["is_single_event"],
+                    })
                 if result.rowcount:
                     print("  Помечено: expert_status='rejected'.")
                 else:
+                    with engine.begin() as conn:
+                        conn.execute(text("""
+                            UPDATE events
+                            SET content_type = :content_type,
+                                is_single_event = :is_single_event
+                            WHERE id = :id
+                        """), {
+                            "id": event_id,
+                            "content_type": classification["content_type"],
+                            "is_single_event": classification["is_single_event"],
+                        })
                     print("  expert_status уже задан, не меняю.")
                 continue
 
@@ -389,14 +588,18 @@ def enrich_with_llm(limit: int | None = None):
                             address = :address,
                             city = :city,
                             summary = :summary,
-                            category = :category
+                            category = :category,
+                            content_type = :content_type,
+                            is_single_event = :is_single_event
                         WHERE id = :id
                     """), params)
         print(
             "  final: "
             f"title={params['title']!r} "
             f"dates={params['start_date']}..{params['end_date']} "
-            f"category={params['category']!r}"
+            f"category={params['category']!r} "
+            f"content_type={params['content_type']!r} "
+            f"is_single_event={params['is_single_event']!r}"
         )
         print(f"✅ Обновлено ID {event_id}: {extracted.get('start_date')} - {extracted.get('end_date')}")
 

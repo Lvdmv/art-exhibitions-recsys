@@ -156,9 +156,9 @@ python -m src.bot.vk_recs_bot
 `pipeline.py` и Airflow DAG `air_exhibitions_pipeline` выполняют одну последовательность шагов через `python -m` (всегда из корня репозитория):
 1. `src.parsers.universal_gallery_parser` — сайты галерей (включая detail-страницы и фильтр прошедших дат, если задано в `galleries_config.py`).
 2. `src.parsers.vk` — посты VK-сообществ.
-3. `src.filter_events` — удаление мусорных записей. **Удаляет строки**: перед каждым DELETE логирует количество затрагиваемых строк; `python -m src.filter_events --dry-run` только показывает счётчики без изменений.
+3. `src.filter_events` — удаление мусорных записей и классификация контента (правила `content_type` ∈ {event, digest, news, promo, merch, open_call, other} и `is_single_event` по title + raw_text; уже заполненные значения не перезаписываются). **Удаляет строки**: перед каждым DELETE логирует количество затрагиваемых строк; `python -m src.filter_events --dry-run` только показывает счётчики без изменений, `--classify-only` заполняет только `content_type`/`is_single_event` (без удаления).
 4. `src.image_dates --pool-only` — vision-модель читает афиши VK-постов актуального пула (сайты галерей — только с `--include-sites`, например `--ids ... --include-sites`; поддерживаются сокращения месяцев «25 дек / 1,2,3 янв» и списки дат).
-5. `src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"` — обогащение Qwen 2.5; даты начала и окончания от LLM сохраняются только при подтверждении текстом/афишей (`is_date_confirmed`), reference date = `published_at` или `created_at`; в актуальном пуле при пустых `start_date`/`end_date` используются `image_start_date`/`image_end_date`.
+5. `src.llm_enricher "modelscope.cn/Qwen/Qwen2.5-7B-Instruct-GGUF:latest"` — обогащение Qwen 2.5 (summary, category, даты, а также `content_type`/`is_single_event`; `uncertain`/`NULL` от LLM не затирают существующие значения и нормализуются по правилам); даты начала и окончания от LLM сохраняются только при подтверждении текстом/афишей (`is_date_confirmed`), reference date = `published_at` или `created_at`; в актуальном пуле при пустых `start_date`/`end_date` используются `image_start_date`/`image_end_date`.
 6. `src.generate_embeddings` — текстовые эмбеддинги (384).
 7. `src.generate_image_embeddings` — CLIP-эмбеддинги афиш (512).
 
