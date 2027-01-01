@@ -17,7 +17,7 @@ with DAG(
     default_args=default_args,
     description='Еженедельный read-only аудит контент-фильтра ленты',
     schedule_interval='0 9 * * 1',  # понедельник 9:00
-    start_date=datetime(2027, 1, 4),
+    start_date=datetime(2026, 12, 28),
     catchup=False,
     tags=['art', 'recsys', 'audit'],
 ) as dag:
