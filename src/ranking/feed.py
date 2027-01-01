@@ -882,13 +882,20 @@ def _load_interacted_event_ids(user_id: int, actions=None) -> set[int]:
         }
 
 
-def _annotate_and_filter_event_types(events):
-    """Проставляет event_type и убирает из ленты open call/ярмарки/акции."""
+def _annotate_and_filter_event_types(
+    events,
+    filter_stats: dict[str, int] | None = None,
+):
+    """Проставляет event_type и убирает из ленты open call/ярмарки/акции/«другое»."""
     result = []
     for event in events:
         event_type = classify_event_type(event)
         event["event_type"] = event_type
         if event_type in EXCLUDED_FEED_EVENT_TYPES:
+            continue
+        if event_type == OTHER_EVENT_TYPE:
+            if filter_stats is not None:
+                filter_stats["excluded_by_other"] += 1
             continue
         result.append(event)
     return result
@@ -899,7 +906,7 @@ def _new_filter_stats() -> dict[str, int]:
         "excluded_by_content_type": 0,
         "excluded_by_is_single_event": 0,
         "excluded_by_safety_net": 0,
-        "excluded_by_other_limit_none": 0,
+        "excluded_by_other": 0,
     }
 
 
@@ -1038,9 +1045,10 @@ def _fetch_candidates(
         for event in events
         if not _is_llm_garbage(event) and _is_dated_vk_post(event)
     ]
-    # Тип события: open call/ярмарки/акции убираем из ленты, остальные
-    # не-выставочные (лекции, фестивали, мастер-классы...) понижаем.
-    events = _annotate_and_filter_event_types(events)
+    # Тип события: open call/ярмарки/акции и «другое» убираем из ленты
+    # при любом limit, остальные не-выставочные (лекции, фестивали,
+    # мастер-классы...) понижаем.
+    events = _annotate_and_filter_event_types(events, filter_stats)
     # Те же ступени дедупликации, что и в serving.get_actual_events(),
     # плюс fuzzy-схлопывание одной выставки одного художника в галерее.
     # Дедуп считаем по всему пулу без учёта exclude_set, а затем убираем
@@ -1214,13 +1222,13 @@ def _merge_collaborative_candidates(
             ]
         extra = []
         rows = _filter_feed_content(rows, filter_stats)
+        rows = [
+            row
+            for row in rows
+            if not _is_llm_garbage(row) and _is_dated_vk_post(row)
+        ]
+        rows = _annotate_and_filter_event_types(rows, filter_stats)
         for row in rows:
-            if _is_llm_garbage(row) or not _is_dated_vk_post(row):
-                continue
-            event_type = classify_event_type(row)
-            if event_type in EXCLUDED_FEED_EVENT_TYPES:
-                continue
-            row["event_type"] = event_type
             row["collaborative_score"] = scores_by_id.get(int(row["id"]), 0.0)
             row["source_collab"] = "collaborative"
             extra.append(row)
@@ -1261,9 +1269,10 @@ def get_feed(
       * like — не исключается, показывается внизу ленты;
       * skip — исключён из ленты; если пропущено всё и пул иначе был бы
         пуст — события возвращаются как fallback, чтобы лента не была «0»;
-      * не-выставочные (лекция/концерт/фестиваль/...) и «другое»
-        (явная LLM-метка или fallback, включая анонсы/новости)
-        понижаются ниже выставок;
+      * не-выставочные (лекция/концерт/фестиваль/...) понижаются ниже
+        выставок;
+      * «другое» (явная LLM-метка или fallback, включая анонсы/новости)
+        исключается при любом limit;
       * экспертный skip (<EXPERT_VK_ID>, vk_recs_bot) не исключается, а мягко
         понижается на EXPERT_SKIP_PENALTY (0.25) к similarity-рангу;
       * open_call/ярмарка/акция исключаются (в т.ч. fallback при NULL).
@@ -1358,20 +1367,7 @@ def get_feed(
         active_events = events
     events = active_events
 
-    if limit is None:
-        # Вариант 1: при листании всего пула не отдаём хвост «другое».
-        before_other = len(events)
-        events = [
-            event
-            for event in events
-            if event.get("event_type") != OTHER_EVENT_TYPE
-        ]
-        filter_stats["excluded_by_other_limit_none"] += (
-            before_other - len(events)
-        )
-        top_events = events
-    else:
-        top_events = events[: max(int(limit), 0)]
+    top_events = events if limit is None else events[: max(int(limit), 0)]
     if any(filter_stats.values()):
         print(
             "feed: исключено — content_type!=event: "
@@ -1379,8 +1375,8 @@ def get_feed(
             "is_single_event=false: "
             f"{filter_stats['excluded_by_is_single_event']}, "
             f"safety-net(NULL): {filter_stats['excluded_by_safety_net']}, "
-            "«другое» при limit=None: "
-            f"{filter_stats['excluded_by_other_limit_none']}",
+            "«другое»: "
+            f"{filter_stats['excluded_by_other']}",
             flush=True,
         )
     for event in top_events:

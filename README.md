@@ -57,6 +57,9 @@ Retrieval (кандидаты):
   если start_date/end_date пусты, берутся проверенные image_start_date/image_end_date;
   отсекаются события старше 12 месяцев (COALESCE(start_date, end_date) < сегодня - 12 мес.),
   битые даты (длительность > 2 лет) и expert_status='rejected'.
+  В ленту попадают только одиночные события: content_type='event',
+  is_single_event=true (для старых NULL — safety-net по title/raw_text);
+  event_type='другое' исключается при любом limit.
   Сходство с профилем считается по косинусу в pgvector:
   текст (embedding, 384) и визуал (image_embedding, 512) смешиваются
   с весом config.IMAGE_SIMILARITY_WEIGHT (по умолчанию 0.5). Профиль ленты:
