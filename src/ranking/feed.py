@@ -41,6 +41,7 @@ from src.ranking.retrieval import (
 )
 from src.ranking.serving import (
     EXCLUDED_FEED_EVENT_TYPES,
+    FEED_EVENT_HORIZON_DAYS,
     NON_EXHIBITION_EVENT_TYPES,
     OTHER_EVENT_TYPE,
     _aliases_of,
@@ -970,6 +971,7 @@ def _new_filter_stats() -> dict[str, int]:
         "excluded_by_content_type": 0,
         "excluded_by_is_single_event": 0,
         "excluded_by_safety_net": 0,
+        "excluded_by_far_future": 0,
         "excluded_by_other": 0,
     }
 
@@ -1439,6 +1441,8 @@ def get_feed(
             "is_single_event=false: "
             f"{filter_stats['excluded_by_is_single_event']}, "
             f"safety-net(NULL): {filter_stats['excluded_by_safety_net']}, "
+            f"анонс>+{FEED_EVENT_HORIZON_DAYS}д: "
+            f"{filter_stats['excluded_by_far_future']}, "
             "«другое»: "
             f"{filter_stats['excluded_by_other']}",
             flush=True,

@@ -171,10 +171,17 @@ def classification_params(row, extracted):
     is_single_event = (
         llm_is_single if llm_is_single is not None else existing_is_single
     )
-    if content_type is not None and content_type != "event":
+    if content_type == "event":
+        if is_single_event is False:
+            # Противоречие: модель вернула «event» вместе с
+            # is_single_event=false. Событие обязано быть одиночным
+            # (audit event_false_or_not_true), поэтому понижаем тип до
+            # «other» (согласованный вариант 2b; фид это не расширяет).
+            content_type = "other"
+        elif is_single_event is None:
+            is_single_event = True
+    elif content_type is not None:
         is_single_event = False
-    elif content_type == "event" and is_single_event is None:
-        is_single_event = True
     return {
         "content_type": content_type,
         "is_single_event": is_single_event,
@@ -348,6 +355,7 @@ def extract_with_llm(
                - true — пост описывает ОДНО конкретное событие/выставку/проект (обычно content_type="event"); несколько мероприятий вокруг одной выставки (вернисаж + встреча + медиация) — это true;
                - false — пост объединяет несколько РАЗНЫХ выставок/событий/площадок, это подборка/дайджест/афиша недели, либо это news/promo/merch/open_call/other.
                Если не уверен — верни null.
+            10. Если пост про премию/награду/конкурс как ПРОЦЕСС (этапы, туры, результаты, голосование, объявление или представление участников, «стали известны», приём заявок), а не анонс конкретной выставки — верни content_type="news" (допустимо "promo"/"open_call"/"other"), is_single_event=false. content_type="event" и is_single_event=true оставляй только если пост анонсирует саму выставку (например, «выставка номинантов» с датами и местом).
 
             Приоритетные правила:
             - Поздравление, приветствие, знакомство сообщества, приглашение к партнёрству или график работы → other, даже если упомянуты выставки, юбилей или имя художника.

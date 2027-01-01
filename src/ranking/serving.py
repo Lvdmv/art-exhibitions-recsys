@@ -7,7 +7,7 @@
 """
 
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from difflib import SequenceMatcher
 from typing import Optional, Sequence
 
@@ -26,6 +26,16 @@ from src.ranking.retrieval import effective_end_date, retrieve_candidates
 AGGREGATOR_VK_DOMAINS = {"art_exhibitions_spb"} | set(
     getattr(galleries_config, "AGGREGATOR_VK_DOMAINS", ())
 )
+
+# Горизонт анонса: пост считается событием, только если его начало уже
+# наступило или наступит не позже чем через FEED_EVENT_HORIZON_DAYS дней.
+# Если начало дальше горизонта — это анонс/новость, а не событие.
+# Проверяем на отдаче (feed_content_filter_reason), а НЕ в БД: правило
+# зависит от CURRENT_DATE, а хранимый content_type так не обновляется
+# (filter_events.classify_events заполняет только NULL-строки), поэтому
+# дата-зависимую метку нельзя замораживать в events.content_type —
+# иначе реальная выставка навсегда осталась бы «новостью».
+FEED_EVENT_HORIZON_DAYS = 7
 
 _TITLE_NOISE_RE = re.compile(r"[^0-9a-zа-я]+")
 # Префикс конкурса «Открывая новые имена-2026.» не отличает одну выставку
@@ -643,12 +653,34 @@ FEED_SAFETY_NET_RE = re.compile(
 )
 
 
+def _event_effective_start(event) -> Optional[date]:
+    """Дата начала: start_date, иначе image_start_date (vision).
+
+    None, если обе даты отсутствуют — тогда правило горизонта не
+    применяется (поведение как раньше).
+    """
+    for key in ("start_date", "image_start_date"):
+        value = event.get(key)
+        if value is None:
+            continue
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+        try:
+            return datetime.fromisoformat(str(value).strip()).date()
+        except ValueError:
+            continue
+    return None
+
+
 def feed_content_filter_reason(event) -> Optional[str]:
     """Причина исключения события из ленты по content_type/смыслу.
 
     Жёстко исключаем:
       * content_type IS NOT NULL AND content_type <> 'event';
       * is_single_event = false;
+      * event с началом дальше FEED_EVENT_HORIZON_DAYS (анонс/новость);
       * при content_type IS NULL — safety-net по title + raw_text.
     Возвращает ключ счётчика или None, если событие допустимо.
     """
@@ -671,6 +703,12 @@ def feed_content_filter_reason(event) -> Optional[str]:
         )
         if FEED_SAFETY_NET_RE.search(text_value):
             return "excluded_by_safety_net"
+    if content_type == "event":
+        start = _event_effective_start(event)
+        if start is not None and start > date.today() + timedelta(
+            days=FEED_EVENT_HORIZON_DAYS
+        ):
+            return "excluded_by_far_future"
     return None
 
 
