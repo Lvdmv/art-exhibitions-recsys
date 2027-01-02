@@ -30,6 +30,7 @@ from config import (
     MY_CLICK_WEIGHT,
     MY_LIKE_WEIGHT,
     MY_SKIP_WEIGHT,
+    OWNER_VK_ID,
     SYNTHETIC_SOURCE,
     SYNTHETIC_USER_ID_MAX,
     SYNTHETIC_USER_ID_MIN,
@@ -65,6 +66,13 @@ from src.user_tags import get_user_tags, match_event_tags
 # Эксперт, чьи лайки используются как «популярность» в cold-start.
 # Личные лайки <OWNER_VK_ID> в глобальные предпочтения не попадают.
 EXPERT_USER_ID = EXPERT_VK_ID
+
+# Владелец бота (config.OWNER_VK_ID). Только ему skip-карточки не
+# исключаются из ленты, а отдаются отдельным блоком строго после всей
+# основной выдачи (см. _split_owner_skipped_block). OWNER_VK_ID=0 →
+# правило выключено, чтобы uid=0 («профиль по умолчанию») не получил
+# поведение владельца.
+OWNER_USER_ID = int(OWNER_VK_ID or 0)
 
 # Канал, действия из которого формируют личный профиль пользователя.
 # Разметка из vk_recs_bot — рабочая, а не вкусовая, поэтому в профиль
@@ -556,6 +564,42 @@ def _is_synthetic_user(user_id) -> bool:
     except (TypeError, ValueError):
         return False
     return SYNTHETIC_USER_ID_MIN <= uid <= SYNTHETIC_USER_ID_MAX
+
+
+def _is_owner(user_id) -> bool:
+    """Владелец бота (config.OWNER_VK_ID), без хардкода.
+
+    OWNER_VK_ID=0 (не задан) → правило выключено; None/garbage/uid=0 и
+    синтетические id владельцем не считаются.
+    """
+    if OWNER_USER_ID <= 0:
+        return False
+    try:
+        return int(user_id or 0) == OWNER_USER_ID
+    except (TypeError, ValueError):
+        return False
+
+
+def _split_owner_skipped_block(
+    events: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    """Делит отсортированную ленту на (не-skip, skip) для владельца.
+
+    Список уже отсортирован _feed_sort_key, поэтому обе части сохраняют
+    обычный порядок ранжирования. Skip-карточки не смешиваются с
+    рекомендациями: они идут отдельным блоком строго после основной
+    ленты. Каждой карточке проставляется is_skipped для показа пометки.
+    """
+    non_skipped: list[dict] = []
+    skipped: list[dict] = []
+    for event in events:
+        if event.get("feed_bucket") == FEED_BUCKET_SKIPPED:
+            event["is_skipped"] = True
+            skipped.append(event)
+        else:
+            event["is_skipped"] = False
+            non_skipped.append(event)
+    return non_skipped, skipped
 
 
 def _load_positive_profile(user_id: int):
@@ -1335,6 +1379,11 @@ def get_feed(
       * like — не исключается, показывается внизу ленты;
       * skip — исключён из ленты; если пропущено всё и пул иначе был бы
         пуст — события возвращаются как fallback, чтобы лента не была «0»;
+        исключение: владелец бота (config.OWNER_VK_ID) — его skip-карточки
+        не исключаются и не смешиваются с рекомендациями: они идут
+        отдельным блоком строго после всей основной ленты, с полем
+        is_skipped=True (см. _split_owner_skipped_block и skipped_count
+        в ответе); остальным пользователям поведение не меняется;
       * не-выставочные (лекция/концерт/фестиваль/...) понижаются ниже
         выставок;
       * «другое» (явная LLM-метка или fallback, включая анонсы/новости)
@@ -1422,16 +1471,28 @@ def get_feed(
         )
 
     events.sort(key=_feed_sort_key)
-    active_events = [
-        event
-        for event in events
-        if event.get("feed_bucket") != FEED_BUCKET_SKIPPED
-    ]
-    if not active_events and events:
-        # Пропущено всё — не отдаём пустую ленту, возвращаем весь пул
-        # (skip-события внизу).
-        active_events = events
-    events = active_events
+    # Владелец бота (config.OWNER_VK_ID): skip-карточки не исключаются и не
+    # смешиваются с рекомендациями — они отдаются отдельным блоком строго
+    # после всей основной ленты (после like). Граница явная: skipped_count
+    # в ответе и is_skipped=True на карточках блока.
+    # Для всех остальных поведение прежнее: skip исключается, с fallback на
+    # весь пул, если пропущено всё.
+    skipped_count = 0
+    if _is_owner(user_id):
+        non_skipped, skipped = _split_owner_skipped_block(events)
+        events = non_skipped + skipped
+        skipped_count = len(skipped)
+    else:
+        active_events = [
+            event
+            for event in events
+            if event.get("feed_bucket") != FEED_BUCKET_SKIPPED
+        ]
+        if not active_events and events:
+            # Пропущено всё — не отдаём пустую ленту, возвращаем весь пул
+            # (skip-события внизу).
+            active_events = events
+        events = active_events
 
     top_events = events if limit is None else events[: max(int(limit), 0)]
     if any(filter_stats.values()):
@@ -1462,6 +1523,9 @@ def get_feed(
         "mode": mode,
         "events": top_events,
         "total_candidates": len(events),
+        # Граница основной ленты и skip-блока владельца: skip-карточки
+        # идут последними, их ровно skipped_count (для остальных — 0).
+        "skipped_count": skipped_count,
         "filter_stats": filter_stats,
     }
 

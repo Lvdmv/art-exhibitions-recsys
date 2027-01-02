@@ -451,6 +451,12 @@ def _category_tags(category) -> str:
 def format_card(event, today: date | None = None) -> str:
     """Карточка события в формате для сообщения VK."""
     lines = [f"🖼️ {_clean_title(event.get('title'))}"]
+    # Пометка для skip-блока владельца (лог: карточка уже была скипнута,
+    # показываем её в конце ленты). is_skipped ставит feed.get_feed только
+    # владельцу (config.OWNER_VK_ID), обычным пользователям skip не
+    # показывается вовсе — пометка не появляется.
+    if event.get("is_skipped") or event.get("feed_bucket") == "skipped":
+        lines.append("⏭️ Вы скипнули эту выставку — она в конце ленты")
 
     place = gallery_name(event)
     address = str(event.get("address") or "").strip()
@@ -554,7 +560,7 @@ def format_explanation(meta: dict) -> str:
             "new": "неоценённое (сортировка по similarity)",
             "seen": "просмотрено/клик (не исключается)",
             "liked": "вы поставили ❤️ (внизу ленты)",
-            "skipped": "пропущено (fallback: пропущено всё)",
+            "skipped": "пропущено (вы скипнули; показывается в конце ленты)",
         }
         lines.append(
             "Место в ленте: "

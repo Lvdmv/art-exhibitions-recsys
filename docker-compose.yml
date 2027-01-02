@@ -44,6 +44,10 @@ services:
       # кнопка «?» (объяснение показа) в карточке не показывается даже
       # владельцу, т.к. в контейнере load_dotenv() не находит .env.
       OWNER_VK_ID: ${OWNER_VK_ID:-}
+      # Эксперт: feed.EXPERT_USER_ID — экспертные like (популярность в
+      # cold-start) и expert_skip_penalty. Без него в контейнере обе
+      # метки = 0 (предупреждение «EXPERT_VK_ID не задан в .env»).
+      EXPERT_VK_ID: ${EXPERT_VK_ID:-}
     depends_on:
       db:
         condition: service_healthy
